@@ -1,0 +1,381 @@
+-- ==========================================
+-- DBU HUB - PART 1: Services, Config, & Frame
+-- ==========================================
+local CoreGui = game:GetService("CoreGui")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- DBU Settings & State Variables
+local dbuSettings = {
+    AutoFarm = false,
+    AutoQuest = false,
+    AutoTransform = false,
+    AutoCharge = false,
+    AutoRebirth = false,
+    GodMode = false,
+}
+
+local selectedPlanet = "Earth"
+local planetsList = {"Earth", "Bills Planet", "Future", "Namek"}
+
+-- GUI Creation
+if CoreGui:FindFirstChild("DBUMasterHub") then
+    CoreGui.DBUMasterHub:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "DBUMasterHub"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = CoreGui
+
+local toggleGuiBtn = Instance.new("TextButton")
+toggleGuiBtn.Name = "ToggleGuiBtn"
+toggleGuiBtn.Size = UDim2.new(0, 60, 0, 30)
+toggleGuiBtn.Position = UDim2.new(0, 10, 0.3, 0)
+toggleGuiBtn.BackgroundColor3 = Color3.fromRGB(45, 35, 60)
+toggleGuiBtn.Text = "DBU"
+toggleGuiBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleGuiBtn.TextSize, toggleGuiBtn.Font = 12, Enum.Font.SourceSansBold
+toggleGuiBtn.Parent = screenGui
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 6)
+toggleCorner.Parent = toggleGuiBtn
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 480, 0, 195) 
+mainFrame.Position = UDim2.new(0.5, -240, 0.3, -97)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = screenGui
+
+local frameCorner = Instance.new("UICorner")
+frameCorner.CornerRadius = UDim.new(0, 6)
+frameCorner.Parent = mainFrame
+
+toggleGuiBtn.MouseButton1Click:Connect(function()
+    mainFrame.Visible = not mainFrame.Visible
+end)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Name = "Title"
+titleLabel.Size = UDim2.new(1, 0, 0, 24)
+titleLabel.BackgroundColor3 = Color3.fromRGB(40, 30, 55)
+titleLabel.Text = " Dragon Blox Ultimate Hub"
+titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleLabel.TextSize = 13
+titleLabel.Font = Enum.Font.SourceSansBold
+titleLabel.Parent = mainFrame
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 6)
+titleCorner.Parent = titleLabel
+
+-- Dragging Logic
+local dragging, dragInput, dragStart, startPos
+titleLabel.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = mainFrame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+titleLabel.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then dragInput = input end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        mainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+-- ==========================================
+-- DBU HUB - PART 2: Tabs, Buttons, & Toggles
+-- ==========================================
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, 0, 0, 26)
+tabBar.Position = UDim2.new(0, 0, 0, 24)
+tabBar.BackgroundColor3 = Color3.fromRGB(25, 20, 35)
+tabBar.BorderSizePixel = 0
+tabBar.Parent = mainFrame
+
+local tab1Btn = Instance.new("TextButton")
+tab1Btn.Size = UDim2.new(0.5, 0, 1, 0)
+tab1Btn.Position = UDim2.new(0, 0, 0, 0)
+tab1Btn.BackgroundColor3 = Color3.fromRGB(60, 45, 80)
+tab1Btn.Text = "Farm & Combat"
+tab1Btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+tab1Btn.Font = Enum.Font.SourceSansBold
+tab1Btn.TextSize = 12
+tab1Btn.BorderSizePixel = 0
+tab1Btn.Parent = tabBar
+
+local tab2Btn = Instance.new("TextButton")
+tab2Btn.Size = UDim2.new(0.5, 0, 1, 0)
+tab2Btn.Position = UDim2.new(0.5, 0, 0, 0)
+tab2Btn.BackgroundColor3 = Color3.fromRGB(30, 25, 45)
+tab2Btn.Text = "Character & Misc"
+tab2Btn.TextColor3 = Color3.fromRGB(180, 180, 180)
+tab2Btn.Font = Enum.Font.SourceSansBold
+tab2Btn.TextSize = 12
+tab2Btn.BorderSizePixel = 0
+tab2Btn.Parent = tabBar
+
+local page1 = Instance.new("Frame")
+page1.Size = UDim2.new(1, -10, 1, -55)
+page1.Position = UDim2.new(0, 5, 0, 55)
+page1.BackgroundTransparency = 1
+page1.Visible = true
+page1.Parent = mainFrame
+
+local page2 = Instance.new("Frame")
+page2.Size = UDim2.new(1, -10, 1, -55)
+page2.Position = UDim2.new(0, 5, 0, 55)
+page2.BackgroundTransparency = 1
+page2.Visible = false
+page2.Parent = mainFrame
+
+tab1Btn.MouseButton1Click:Connect(function()
+    page1.Visible = true
+    page2.Visible = false
+    tab1Btn.BackgroundColor3 = Color3.fromRGB(60, 45, 80)
+    tab1Btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    tab2Btn.BackgroundColor3 = Color3.fromRGB(30, 25, 45)
+    tab2Btn.TextColor3 = Color3.fromRGB(180, 180, 180)
+end)
+
+tab2Btn.MouseButton1Click:Connect(function()
+    page1.Visible = false
+    page2.Visible = true
+    tab2Btn.BackgroundColor3 = Color3.fromRGB(60, 45, 80)
+    tab2Btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    tab1Btn.BackgroundColor3 = Color3.fromRGB(30, 25, 45)
+    tab1Btn.TextColor3 = Color3.fromRGB(180, 180, 180)
+end)
+
+-- Page 1 Layout & Columns
+local containerLayout = Instance.new("UIListLayout")
+containerLayout.Parent = page1
+containerLayout.FillDirection = Enum.FillDirection.Horizontal
+containerLayout.SortOrder = Enum.SortOrder.LayoutOrder
+containerLayout.Padding = UDim.new(0, 5)
+containerLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function createColumn(parent)
+    local col = Instance.new("Frame")
+    col.Size = UDim2.new(0, 150, 1, 0)
+    col.BackgroundTransparency = 1
+    col.Parent = parent
+    local layout = Instance.new("UIListLayout")
+    layout.Parent = col
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Padding = UDim.new(0, 4)
+    return col
+end
+
+local function createToggleInCol(col, name, text)
+    local btn = Instance.new("TextButton")
+    btn.Name = name
+    btn.Size = UDim2.new(1, 0, 0, 26)
+    btn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    btn.Text = text .. ": OFF"
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.TextSize = 11
+    btn.Font = Enum.Font.SourceSansBold
+    btn.Parent = col
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 4)
+    corner.Parent = btn
+    return btn
+end
+
+local col1 = createColumn(page1)
+col1.LayoutOrder = 1
+local farmToggle = createToggleInCol(col1, "FarmToggle", "Auto Farm")
+local questToggle = createToggleInCol(col1, "QuestToggle", "Auto Quest")
+
+local col2 = createColumn(page1)
+col2.LayoutOrder = 2
+local transformToggle = createToggleInCol(col2, "TransformToggle", "Auto Transform")
+local chargeToggle = createToggleInCol(col2, "ChargeToggle", "Auto Charge")
+
+local col3 = createColumn(page1)
+col3.LayoutOrder = 3
+local rebirthToggle = createToggleInCol(col3, "RebirthToggle", "Auto Rebirth")
+local godModeToggle = createToggleInCol(col3, "GodModeToggle", "God Mode")
+
+-- Button Connections
+farmToggle.MouseButton1Click:Connect(function()
+    dbuSettings.AutoFarm = not dbuSettings.AutoFarm
+    farmToggle.Text = dbuSettings.AutoFarm and "Auto Farm: ON" or "Auto Farm: OFF"
+    farmToggle.BackgroundColor3 = dbuSettings.AutoFarm and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 50, 50)
+end)
+
+questToggle.MouseButton1Click:Connect(function()
+    dbuSettings.AutoQuest = not dbuSettings.AutoQuest
+    questToggle.Text = dbuSettings.AutoQuest and "Auto Quest: ON" or "Auto Quest: OFF"
+    questToggle.BackgroundColor3 = dbuSettings.AutoQuest and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 50, 50)
+end)
+
+transformToggle.MouseButton1Click:Connect(function()
+    dbuSettings.AutoTransform = not dbuSettings.AutoTransform
+    transformToggle.Text = dbuSettings.AutoTransform and "Auto Transform: ON" or "Auto Transform: OFF"
+    transformToggle.BackgroundColor3 = dbuSettings.AutoTransform and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 50, 50)
+end)
+
+chargeToggle.MouseButton1Click:Connect(function()
+    dbuSettings.AutoCharge = not dbuSettings.AutoCharge
+    chargeToggle.Text = dbuSettings.AutoCharge and "Auto Charge: ON" or "Auto Charge: OFF"
+    chargeToggle.BackgroundColor3 = dbuSettings.AutoCharge and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 50, 50)
+end)
+
+rebirthToggle.MouseButton1Click:Connect(function()
+    dbuSettings.AutoRebirth = not dbuSettings.AutoRebirth
+    rebirthToggle.Text = dbuSettings.AutoRebirth and "Auto Rebirth: ON" or "Auto Rebirth: OFF"
+    rebirthToggle.BackgroundColor3 = dbuSettings.AutoRebirth and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 50, 50)
+end)
+
+godModeToggle.MouseButton1Click:Connect(function()
+    dbuSettings.GodMode = not dbuSettings.GodMode
+    godModeToggle.Text = dbuSettings.GodMode and "God Mode: ON" or "God Mode: OFF"
+    godModeToggle.BackgroundColor3 = dbuSettings.GodMode and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 50, 50)
+    
+    pcall(function()
+        if dbuSettings.GodMode then
+            LocalPlayer.Character.Humanoid.MaxHealth = math.huge
+            LocalPlayer.Character.Humanoid.Health = math.huge
+        end
+    end)
+end)
+
+-- Page 2 Layout (Misc / Teleports)
+local page2Layout = Instance.new("UIListLayout")
+page2Layout.Parent = page2
+page2Layout.SortOrder = Enum.SortOrder.LayoutOrder
+page2Layout.Padding = UDim.new(0, 10)
+page2Layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+page2Layout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local safeSpotBtn = Instance.new("TextButton")
+safeSpotBtn.Size = UDim2.new(0, 220, 0, 40)
+safeSpotBtn.BackgroundColor3 = Color3.fromRGB(70, 40, 110)
+safeSpotBtn.Text = "Teleport to Safe Zone"
+safeSpotBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+safeSpotBtn.Font = Enum.Font.SourceSansBold
+safeSpotBtn.TextSize = 14
+safeSpotBtn.Parent = page2
+
+local safeCorner = Instance.new("UICorner")
+safeCorner.CornerRadius = UDim.new(0, 6)
+safeCorner.Parent = safeSpotBtn
+
+safeSpotBtn.MouseButton1Click:Connect(function()
+    pcall(function()
+        local char = LocalPlayer.Character
+        if char and char:FindFirstChild("HumanoidRootPart") then
+            char.HumanoidRootPart.CFrame = CFrame.new(0, 5000, 0)
+        end
+    end)
+end)
+-- ==========================================
+-- DBU HUB - PART 3: Automation Loops (Anti-Lag)
+-- ==========================================
+
+-- 1. Auto Charge Loop
+task.spawn(function()
+    while true do
+        if dbuSettings.AutoCharge then
+            pcall(function()
+                local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+                local chargeRemote = remotes and remotes:FindFirstChild("Charge")
+                if chargeRemote then
+                    chargeRemote:InvokeServer()
+                end
+            end)
+            task.wait(0.2)
+        else
+            task.wait(0.5)
+        end
+    end
+end)
+
+-- 2. Auto Transform Loop
+task.spawn(function()
+    while true do
+        if dbuSettings.AutoTransform then
+            pcall(function()
+                local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+                local transformRemote = remotes and remotes:FindFirstChild("Transform")
+                if transformRemote then
+                    transformRemote:InvokeServer()
+                end
+            end)
+            task.wait(3.0)
+        else
+            task.wait(1.0)
+        end
+    end
+end)
+
+-- 3. Auto Rebirth Loop
+task.spawn(function()
+    while true do
+        if dbuSettings.AutoRebirth then
+            pcall(function()
+                local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+                local rebirthRemote = remotes and remotes:FindFirstChild("Rebirth")
+                if rebirthRemote then
+                    rebirthRemote:InvokeServer()
+                end
+            end)
+            task.wait(5.0)
+        else
+            task.wait(1.0)
+        end
+    end
+end)
+
+-- 4. Auto Farm & Combat Loop (Optimized for Mobile)
+task.spawn(function()
+    while true do
+        if dbuSettings.AutoFarm or dbuSettings.AutoQuest then
+            pcall(function()
+                local char = LocalPlayer.Character
+                if char and char:FindFirstChild("HumanoidRootPart") then
+                    local hrp = char.HumanoidRootPart
+                    
+                    -- Safe workspace enemy scan for DBU mobs
+                    for _, obj in ipairs(workspace:GetChildren()) do
+                        if obj:IsA("Model") and obj ~= char then
+                            local humanoid = obj:FindFirstChildOfClass("Humanoid")
+                            local rootPart = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Torso")
+                            
+                            if humanoid and rootPart and humanoid.Health > 0 then
+                                -- Position right above or behind enemy safely
+                                hrp.CFrame = rootPart.CFrame * CFrame.new(0, 0, 3)
+                                
+                                -- Simulate attack click
+                                VirtualUser:Button1Down(Vector2.new(0, 0))
+                                task.wait(0.05)
+                                VirtualUser:Button1Up(Vector2.new(0, 0))
+                                break
+                            end
+                        end
+                    end
+                end
+            end)
+            task.wait(0.1)
+        else
+            task.wait(0.5)
+        end
+    end
+end)
