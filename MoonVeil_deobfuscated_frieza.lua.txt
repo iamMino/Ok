@@ -1,0 +1,1123 @@
+--deobfuscated by 478 Universal Deobfuscator (https://discord.gg/GtXntTuCpr)
+-- Updated with Frieza & FriezaSoldiers workspace support, checklists, and focus logic
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local Moves = ReplicatedStorage:WaitForChild("Moves")
+local Ki = Moves:WaitForChild("Ki")
+local lastMoves = Ki:WaitForChild("lastMoves")
+lastMoves:WaitForChild("Remote")
+local Moves2 = ReplicatedStorage:WaitForChild("Moves")
+local Melee = Moves2:WaitForChild("Melee")
+Melee:WaitForChild("Remote")
+local World = ReplicatedStorage:WaitForChild("World")
+local Dialogue = World:WaitForChild("Dialogue")
+Dialogue:WaitForChild("Remote")
+
+local SatouHubGui = PlayerGui:FindFirstChild("SatouHubGui")
+if SatouHubGui then
+	SatouHubGui:Destroy()
+end
+
+-- Frieza & NPC workspace config
+local FRIEZA_PATH = { "Namek", "NPCs", "Frieza" }
+local FRIEZA_SOLDIERS_PATH = { "Namek", "NPCs", "FriezaSoldiers" }
+local TP_OFFSET = CFrame.new(0, 0, 2.0)
+
+local state = {
+	autoFarm = false,
+	autoBlock = false,
+	autoTeleport = false,
+	autoAttack = true,
+	antiLag = false,
+	antiAFK = true,
+	noClip = false,
+	antiStun = false,
+	attackTargets = {
+		Bandits = true,
+		BioMen = true,
+		Frieza = true,
+		FriezaSoldiers = true,
+		Goku = false,
+		Dummies = false,
+	},
+	blockTargets = {
+		Frieza = true,
+		FriezaSoldiers = true,
+		Goku = true,
+		Bandits = true,
+		BioMen = true,
+		Dummies = false,
+		Players = true,
+	},
+}
+
+local lockedTarget = nil
+local lockedLabel = nil
+
+local function resolveWorkspacePath(parts)
+	local curr = Workspace
+	for _, name in ipairs(parts) do
+		if not curr then return nil end
+		curr = curr:FindFirstChild(name)
+	end
+	return curr
+end
+
+local function isAliveNPC(obj)
+	if not obj or not obj.Parent or not obj:IsDescendantOf(Workspace) then
+		return false
+	end
+	local hum = obj:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health <= 0 then
+		return false
+	end
+	return true
+end
+
+local function getDexTargetCFrame(obj)
+	if not obj or not obj.Parent then return nil end
+	if obj:IsA("BasePart") then return obj.CFrame end
+	if obj:IsA("Model") then
+		local okBox, boxCF = pcall(function()
+			local cf = obj:GetBoundingBox()
+			return cf
+		end)
+		if okBox and boxCF then return boxCF end
+		local okPivot, pivotCF = pcall(function()
+			return obj:GetPivot()
+		end)
+		if okPivot and pivotCF then return pivotCF end
+	end
+	if obj:IsA("PVInstance") then
+		local okPivot, pivotCF = pcall(function()
+			return obj:GetPivot()
+		end)
+		if okPivot and pivotCF then return pivotCF end
+	end
+	local part = obj:FindFirstChildWhichIsA("BasePart", true)
+	return part and part.CFrame or nil
+end
+
+local function getFriezaNPC()
+	local frieza = resolveWorkspacePath(FRIEZA_PATH)
+	if frieza and isAliveNPC(frieza) then
+		return frieza
+	end
+	return nil
+end
+
+local function getFriezaSoldiers()
+	local list = {}
+	local folder = resolveWorkspacePath(FRIEZA_SOLDIERS_PATH)
+	if folder then
+		for _, child in ipairs(folder:GetChildren()) do
+			if (child:IsA("Model") or child:IsA("BasePart")) and isAliveNPC(child) then
+				table.insert(list, child)
+			end
+		end
+	end
+	return list
+end
+
+local function findFallbackNPC(keyword)
+	local lowerKey = string.lower(keyword)
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		if (desc:IsA("Model") or desc:IsA("BasePart")) and string.find(string.lower(desc.Name), lowerKey) and isAliveNPC(desc) then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function acquireFocusTarget()
+	-- Priority 1: Frieza (when enabled & present)
+	if state.attackTargets.Frieza then
+		local frieza = getFriezaNPC()
+		if frieza then
+			lockedTarget = frieza
+			lockedLabel = "Frieza"
+			return frieza, "Frieza"
+		end
+	end
+
+	-- Keep current lock until it dies or leaves Workspace
+	if lockedTarget and isAliveNPC(lockedTarget) then
+		return lockedTarget, lockedLabel or lockedTarget.Name
+	end
+	lockedTarget = nil
+	lockedLabel = nil
+
+	-- Priority 2: Frieza Soldiers (covers Frieza's ~10s respawn window)
+	if state.attackTargets.FriezaSoldiers then
+		local soldiers = getFriezaSoldiers()
+		if #soldiers > 0 then
+			lockedTarget = soldiers[1]
+			lockedLabel = "FriezaSoldier"
+			return soldiers[1], "FriezaSoldier"
+		end
+	end
+
+	-- Priority 3: Other checked NPCs
+	if state.attackTargets.Bandits then
+		local t = findFallbackNPC("bandit")
+		if t then lockedTarget, lockedLabel = t, "Bandits"; return t, "Bandits" end
+	end
+	if state.attackTargets.BioMen then
+		local t = findFallbackNPC("bioman")
+		if t then lockedTarget, lockedLabel = t, "BioMen"; return t, "BioMen" end
+	end
+	if state.attackTargets.Goku then
+		local t = findFallbackNPC("goku")
+		if t then lockedTarget, lockedLabel = t, "Goku"; return t, "Goku" end
+	end
+	if state.attackTargets.Dummies then
+		local t = findFallbackNPC("dummy")
+		if t then lockedTarget, lockedLabel = t, "Dummies"; return t, "Dummies" end
+	end
+
+	return nil, nil
+end
+
+local function hasBlockThreat()
+	if state.blockTargets.Frieza and getFriezaNPC() then
+		return true, "Frieza"
+	end
+	if state.blockTargets.FriezaSoldiers and #getFriezaSoldiers() > 0 then
+		return true, "FriezaSoldiers"
+	end
+	if state.blockTargets.Goku and findFallbackNPC("goku") then
+		return true, "Goku"
+	end
+	if state.blockTargets.Bandits and findFallbackNPC("bandit") then
+		return true, "Bandits"
+	end
+	if state.blockTargets.BioMen and findFallbackNPC("bioman") then
+		return true, "BioMen"
+	end
+	if state.blockTargets.Dummies and findFallbackNPC("dummy") then
+		return true, "Dummies"
+	end
+	if state.blockTargets.Players then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+				return true, plr.Name
+			end
+		end
+	end
+	return false, nil
+end
+
+local function teleportToTarget(target)
+	local char = LocalPlayer.Character
+	local targetCF = getDexTargetCFrame(target)
+	if not char or not targetCF then return false end
+
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local destPos = (targetCF * TP_OFFSET).Position
+	local lookCF = CFrame.lookAt(destPos, Vector3.new(targetCF.Position.X, destPos.Y, targetCF.Position.Z))
+
+	pcall(function()
+		if hrp and hrp:IsA("BasePart") then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+			hrp.CFrame = lookCF
+		end
+		char:PivotTo(lookCF)
+	end)
+	return true
+end
+
+LocalPlayer.Idled:Connect(function()
+	if not state.antiAFK then return end
+	VirtualUser:CaptureController()
+	VirtualUser:ClickButton2(Vector2.zero)
+end)
+
+local SatouHubGui2 = Instance.new("ScreenGui")
+SatouHubGui2.Name = "SatouHubGui"
+SatouHubGui2.ResetOnSpawn = false
+SatouHubGui2.IgnoreGuiInset = true
+SatouHubGui2.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+SatouHubGui2.Parent = PlayerGui
+local UIScale = Instance.new("UIScale")
+UIScale.Scale = 1
+UIScale.Parent = SatouHubGui2
+
+local WarningAgreementFrame = Instance.new("Frame")
+WarningAgreementFrame.Name = "WarningAgreementFrame"
+WarningAgreementFrame.Size = UDim2.fromOffset(470, 365)
+WarningAgreementFrame.Position = UDim2.fromOffset(24, 70)
+WarningAgreementFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+WarningAgreementFrame.BorderSizePixel = 0
+WarningAgreementFrame.Active = true
+WarningAgreementFrame.ZIndex = 30
+WarningAgreementFrame.Parent = SatouHubGui2
+Instance.new("UICorner", WarningAgreementFrame).CornerRadius = UDim.new(0, 12)
+local UIStroke = Instance.new("UIStroke", WarningAgreementFrame)
+UIStroke.Color = Color3.fromRGB(220, 145, 45)
+UIStroke.Thickness = 2
+
+local Frame2 = Instance.new("Frame")
+Frame2.Size = UDim2.new(1, 0, 0, 42)
+Frame2.BackgroundColor3 = Color3.fromRGB(36, 28, 22)
+Frame2.BorderSizePixel = 0
+Frame2.Active = true
+Frame2.ZIndex = 31
+Frame2.Parent = WarningAgreementFrame
+Instance.new("UICorner", Frame2).CornerRadius = UDim.new(0, 12)
+
+local TextLabel = Instance.new("TextLabel")
+TextLabel.Size = UDim2.new(1, -24, 1, 0)
+TextLabel.Position = UDim2.fromOffset(12, 0)
+TextLabel.BackgroundTransparency = 1
+TextLabel.Text = "SATOU HUB - SAFETY WARNING & AGREEMENT"
+TextLabel.TextColor3 = Color3.fromRGB(255, 214, 130)
+TextLabel.Font = Enum.Font.GothamBold
+TextLabel.TextSize = 12
+TextLabel.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel.ZIndex = 32
+TextLabel.Parent = Frame2
+
+local ScrollingFrame = Instance.new("ScrollingFrame")
+ScrollingFrame.Size = UDim2.new(1, -20, 1, -54)
+ScrollingFrame.Position = UDim2.fromOffset(10, 48)
+ScrollingFrame.BackgroundTransparency = 1
+ScrollingFrame.BorderSizePixel = 0
+ScrollingFrame.ScrollBarThickness = 4
+ScrollingFrame.CanvasSize = UDim2.fromOffset(0, 0)
+ScrollingFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ScrollingFrame.ZIndex = 31
+ScrollingFrame.Parent = WarningAgreementFrame
+local UIListLayout = Instance.new("UIListLayout", ScrollingFrame)
+UIListLayout.Padding = UDim.new(0, 8)
+UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local TextLabel2 = Instance.new("TextLabel")
+TextLabel2.Size = UDim2.new(1, 0, 0, 0)
+TextLabel2.AutomaticSize = Enum.AutomaticSize.Y
+TextLabel2.BackgroundColor3 = Color3.fromRGB(28, 31, 41)
+TextLabel2.BorderSizePixel = 0
+TextLabel2.Text = "WARNING - PLAY SMART & BE RESPONSIBLE:\n• Do not get caught: avoid obvious or reckless use around other players.\n• Use an alt account and private servers when possible to protect your main account.\n• Use at your own responsibility; you agree to play carefully and follow the rules."
+TextLabel2.TextColor3 = Color3.fromRGB(240, 244, 252)
+TextLabel2.Font = Enum.Font.Gotham
+TextLabel2.TextSize = 11
+TextLabel2.TextWrapped = true
+TextLabel2.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel2.LayoutOrder = 1
+TextLabel2.ZIndex = 32
+TextLabel2.Parent = ScrollingFrame
+Instance.new("UICorner", TextLabel2).CornerRadius = UDim.new(0, 8)
+local UIPadding = Instance.new("UIPadding", TextLabel2)
+UIPadding.PaddingTop = UDim.new(0, 8)
+UIPadding.PaddingBottom = UDim.new(0, 8)
+UIPadding.PaddingLeft = UDim.new(0, 10)
+UIPadding.PaddingRight = UDim.new(0, 10)
+
+local Frame3 = Instance.new("Frame")
+Frame3.Size = UDim2.new(1, 0, 0, 74)
+Frame3.BackgroundColor3 = Color3.fromRGB(34, 24, 28)
+Frame3.BorderSizePixel = 0
+Frame3.LayoutOrder = 2
+Frame3.ZIndex = 32
+Frame3.Parent = ScrollingFrame
+Instance.new("UICorner", Frame3).CornerRadius = UDim.new(0, 8)
+
+local TextLabel3 = Instance.new("TextLabel")
+TextLabel3.Size = UDim2.new(1, -16, 0, 26)
+TextLabel3.Position = UDim2.fromOffset(8, 5)
+TextLabel3.BackgroundTransparency = 1
+TextLabel3.Text = "Support Satou Script: Like & Subscribe to @nah-i8q!"
+TextLabel3.TextColor3 = Color3.fromRGB(255, 220, 220)
+TextLabel3.Font = Enum.Font.GothamBold
+TextLabel3.TextSize = 11
+TextLabel3.TextWrapped = true
+TextLabel3.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel3.ZIndex = 33
+TextLabel3.Parent = Frame3
+
+local TextButton = Instance.new("TextButton")
+TextButton.Size = UDim2.new(0.56, -10, 0, 30)
+TextButton.Position = UDim2.fromOffset(8, 36)
+TextButton.BackgroundColor3 = Color3.fromRGB(185, 38, 42)
+TextButton.BorderSizePixel = 0
+TextButton.Text = "Copy Channel Link"
+TextButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+TextButton.Font = Enum.Font.GothamBold
+TextButton.TextSize = 11
+TextButton.ZIndex = 33
+TextButton.Parent = Frame3
+Instance.new("UICorner", TextButton).CornerRadius = UDim.new(0, 6)
+
+local TextButton2 = Instance.new("TextButton")
+TextButton2.Size = UDim2.new(0.44, -6, 0, 30)
+TextButton2.Position = UDim2.new(0.56, 2, 0, 36)
+TextButton2.BackgroundColor3 = Color3.fromRGB(52, 60, 78)
+TextButton2.BorderSizePixel = 0
+TextButton2.Text = "Like & Sub"
+TextButton2.TextColor3 = Color3.fromRGB(255, 255, 255)
+TextButton2.Font = Enum.Font.GothamBold
+TextButton2.TextSize = 11
+TextButton2.ZIndex = 33
+TextButton2.Parent = Frame3
+Instance.new("UICorner", TextButton2).CornerRadius = UDim.new(0, 6)
+
+local TextButton3 = Instance.new("TextButton")
+TextButton3.Size = UDim2.new(1, 0, 0, 38)
+TextButton3.BackgroundColor3 = Color3.fromRGB(36, 42, 56)
+TextButton3.BorderSizePixel = 0
+TextButton3.Text = "[  ]  I understand: stay low-key, don't get caught & be responsible"
+TextButton3.TextColor3 = Color3.fromRGB(245, 248, 255)
+TextButton3.Font = Enum.Font.GothamBold
+TextButton3.TextSize = 11
+TextButton3.TextWrapped = true
+TextButton3.LayoutOrder = 3
+TextButton3.ZIndex = 32
+TextButton3.Parent = ScrollingFrame
+Instance.new("UICorner", TextButton3).CornerRadius = UDim.new(0, 7)
+
+TextButton3.MouseButton1Click:Connect(function()
+	TextButton3.Text = "[x]  I agree to play responsibly and not get caught"
+	TextButton3.BackgroundColor3 = Color3.fromRGB(38, 112, 74)
+end)
+
+local TextButton4 = Instance.new("TextButton")
+TextButton4.Size = UDim2.new(1, 0, 0, 38)
+TextButton4.BackgroundColor3 = Color3.fromRGB(48, 122, 82)
+TextButton4.BorderSizePixel = 0
+TextButton4.Text = "I Agree & Open Satou Hub"
+TextButton4.TextColor3 = Color3.fromRGB(255, 255, 255)
+TextButton4.Font = Enum.Font.GothamBold
+TextButton4.TextSize = 12
+TextButton4.LayoutOrder = 4
+TextButton4.ZIndex = 32
+TextButton4.Parent = ScrollingFrame
+Instance.new("UICorner", TextButton4).CornerRadius = UDim.new(0, 7)
+
+local SatouBubble = Instance.new("TextButton")
+SatouBubble.Name = "SatouBubble"
+SatouBubble.Size = UDim2.fromOffset(62, 62)
+SatouBubble.Position = UDim2.fromOffset(22, 120)
+SatouBubble.BackgroundColor3 = Color3.fromRGB(54, 96, 185)
+SatouBubble.BorderSizePixel = 0
+SatouBubble.Text = "Satou"
+SatouBubble.TextColor3 = Color3.fromRGB(255, 255, 255)
+SatouBubble.Font = Enum.Font.GothamBold
+SatouBubble.TextSize = 14
+SatouBubble.AutoButtonColor = false
+SatouBubble.Visible = false
+SatouBubble.ZIndex = 20
+SatouBubble.Parent = SatouHubGui2
+Instance.new("UICorner", SatouBubble).CornerRadius = UDim.new(1, 0)
+local UIStroke2 = Instance.new("UIStroke", SatouBubble)
+UIStroke2.Color = Color3.fromRGB(145, 185, 255)
+UIStroke2.Thickness = 2
+
+local HubWindow = Instance.new("Frame")
+HubWindow.Name = "HubWindow"
+HubWindow.Size = UDim2.fromOffset(470, 365)
+HubWindow.Position = UDim2.fromOffset(20, 80)
+HubWindow.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+HubWindow.BorderSizePixel = 0
+HubWindow.Active = true
+HubWindow.Visible = false
+HubWindow.Parent = SatouHubGui2
+Instance.new("UICorner", HubWindow).CornerRadius = UDim.new(0, 12)
+local UIStroke3 = Instance.new("UIStroke", HubWindow)
+UIStroke3.Color = Color3.fromRGB(54, 62, 82)
+UIStroke3.Thickness = 1
+
+local TopBar = Instance.new("Frame")
+TopBar.Name = "TopBar"
+TopBar.Size = UDim2.new(1, 0, 0, 42)
+TopBar.BackgroundColor3 = Color3.fromRGB(25, 28, 38)
+TopBar.BorderSizePixel = 0
+TopBar.Active = true
+TopBar.Parent = HubWindow
+Instance.new("UICorner", TopBar).CornerRadius = UDim.new(0, 12)
+
+local Frame6 = Instance.new("Frame")
+Frame6.Size = UDim2.fromOffset(9, 9)
+Frame6.Position = UDim2.fromOffset(12, 16.5)
+Frame6.BackgroundColor3 = Color3.fromRGB(85, 150, 255)
+Frame6.BorderSizePixel = 0
+Frame6.Parent = TopBar
+Instance.new("UICorner", Frame6).CornerRadius = UDim.new(1, 0)
+
+local TextLabel4 = Instance.new("TextLabel")
+TextLabel4.Size = UDim2.new(1, -185, 1, 0)
+TextLabel4.Position = UDim2.fromOffset(27, 0)
+TextLabel4.BackgroundTransparency = 1
+TextLabel4.Text = "SATOU HUB"
+TextLabel4.TextColor3 = Color3.fromRGB(244, 248, 255)
+TextLabel4.Font = Enum.Font.GothamBold
+TextLabel4.TextSize = 13
+TextLabel4.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel4.Parent = TopBar
+
+local TextLabel5 = Instance.new("TextLabel")
+TextLabel5.Size = UDim2.fromOffset(92, 24)
+TextLabel5.Position = UDim2.new(1, -170, 0.5, -12)
+TextLabel5.BackgroundColor3 = Color3.fromRGB(38, 43, 56)
+TextLabel5.BorderSizePixel = 0
+TextLabel5.Text = "PAUSED"
+TextLabel5.TextColor3 = Color3.fromRGB(195, 205, 225)
+TextLabel5.Font = Enum.Font.GothamBold
+TextLabel5.TextSize = 10
+TextLabel5.Parent = TopBar
+Instance.new("UICorner", TextLabel5).CornerRadius = UDim.new(1, 0)
+
+local TextButton6 = Instance.new("TextButton")
+TextButton6.Size = UDim2.fromOffset(32, 28)
+TextButton6.Position = UDim2.new(1, -72, 0.5, -14)
+TextButton6.BackgroundColor3 = Color3.fromRGB(44, 50, 65)
+TextButton6.BorderSizePixel = 0
+TextButton6.Text = "-"
+TextButton6.TextColor3 = Color3.fromRGB(255, 255, 255)
+TextButton6.Font = Enum.Font.GothamBold
+TextButton6.TextSize = 16
+TextButton6.Parent = TopBar
+Instance.new("UICorner", TextButton6).CornerRadius = UDim.new(0, 7)
+
+local TextButton7 = Instance.new("TextButton")
+TextButton7.Size = UDim2.fromOffset(32, 28)
+TextButton7.Position = UDim2.new(1, -36, 0.5, -14)
+TextButton7.BackgroundColor3 = Color3.fromRGB(150, 48, 55)
+TextButton7.BorderSizePixel = 0
+TextButton7.Text = "X"
+TextButton7.TextColor3 = Color3.fromRGB(255, 255, 255)
+TextButton7.Font = Enum.Font.GothamBold
+TextButton7.TextSize = 13
+TextButton7.Parent = TopBar
+Instance.new("UICorner", TextButton7).CornerRadius = UDim.new(0, 7)
+
+local BodyFrame = Instance.new("Frame")
+BodyFrame.Name = "BodyFrame"
+BodyFrame.Size = UDim2.new(1, 0, 1, -42)
+BodyFrame.Position = UDim2.fromOffset(0, 42)
+BodyFrame.BackgroundTransparency = 1
+BodyFrame.Parent = HubWindow
+
+local Frame8 = Instance.new("Frame")
+Frame8.Size = UDim2.new(0, 122, 1, 0)
+Frame8.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
+Frame8.BorderSizePixel = 0
+Frame8.Parent = BodyFrame
+local UIPadding2 = Instance.new("UIPadding", Frame8)
+UIPadding2.PaddingTop = UDim.new(0, 10)
+UIPadding2.PaddingBottom = UDim.new(0, 10)
+UIPadding2.PaddingLeft = UDim.new(0, 8)
+UIPadding2.PaddingRight = UDim.new(0, 8)
+local UIListLayout2 = Instance.new("UIListLayout", Frame8)
+UIListLayout2.Padding = UDim.new(0, 8)
+UIListLayout2.SortOrder = Enum.SortOrder.LayoutOrder
+
+local ScrollingFrame2 = Instance.new("ScrollingFrame")
+ScrollingFrame2.Size = UDim2.new(1, -128, 1, -6)
+ScrollingFrame2.Position = UDim2.fromOffset(125, 3)
+ScrollingFrame2.BackgroundTransparency = 1
+ScrollingFrame2.BorderSizePixel = 0
+ScrollingFrame2.ScrollBarThickness = 5
+ScrollingFrame2.ScrollBarImageColor3 = Color3.fromRGB(100, 120, 160)
+ScrollingFrame2.CanvasSize = UDim2.fromOffset(0, 0)
+ScrollingFrame2.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ScrollingFrame2.Parent = BodyFrame
+local UIPadding3 = Instance.new("UIPadding", ScrollingFrame2)
+UIPadding3.PaddingTop = UDim.new(0, 4)
+UIPadding3.PaddingBottom = UDim.new(0, 14)
+UIPadding3.PaddingLeft = UDim.new(0, 4)
+UIPadding3.PaddingRight = UDim.new(0, 8)
+
+local function applyMobileLayout()
+	UIScale.Scale = 0.78
+	WarningAgreementFrame.Size = UDim2.fromOffset(290, 220)
+	HubWindow.Size = UDim2.fromOffset(290, 220)
+	Frame8.Size = UDim2.new(0, 96, 1, 0)
+	ScrollingFrame2.Size = UDim2.new(1, -102, 1, -6)
+	ScrollingFrame2.Position = UDim2.fromOffset(99, 3)
+end
+applyMobileLayout()
+Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(applyMobileLayout)
+
+local Frame9 = Instance.new("Frame")
+local Frame10 = Instance.new("Frame")
+local Frame11 = Instance.new("Frame")
+for _, v in ipairs({
+	{ frame = Frame11, visible = false },
+	{ frame = Frame10, visible = false },
+	{ frame = Frame9, visible = true },
+}) do
+	v.frame.Size = UDim2.new(1, 0, 0, 0)
+	v.frame.AutomaticSize = Enum.AutomaticSize.Y
+	v.frame.BackgroundTransparency = 1
+	v.frame.Visible = v.visible
+	v.frame.Parent = ScrollingFrame2
+	local l = Instance.new("UIListLayout", v.frame)
+	l.Padding = UDim.new(0, 8)
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+end
+
+local TextButton8 = Instance.new("TextButton")
+TextButton8.Size = UDim2.new(1, 0, 0, 38)
+TextButton8.BorderSizePixel = 0
+TextButton8.Text = "Auto Farm"
+TextButton8.Font = Enum.Font.GothamBold
+TextButton8.TextSize = 12
+TextButton8.LayoutOrder = 1
+TextButton8.Parent = Frame8
+Instance.new("UICorner", TextButton8).CornerRadius = UDim.new(0, 7)
+
+local TextButton9 = Instance.new("TextButton")
+TextButton9.Size = UDim2.new(1, 0, 0, 38)
+TextButton9.BorderSizePixel = 0
+TextButton9.Text = "Others"
+TextButton9.Font = Enum.Font.GothamBold
+TextButton9.TextSize = 12
+TextButton9.LayoutOrder = 2
+TextButton9.Parent = Frame8
+Instance.new("UICorner", TextButton9).CornerRadius = UDim.new(0, 7)
+
+local TextButton10 = Instance.new("TextButton")
+TextButton10.Size = UDim2.new(1, 0, 0, 38)
+TextButton10.BorderSizePixel = 0
+TextButton10.Text = "Credits"
+TextButton10.Font = Enum.Font.GothamBold
+TextButton10.TextSize = 12
+TextButton10.LayoutOrder = 3
+TextButton10.Parent = Frame8
+Instance.new("UICorner", TextButton10).CornerRadius = UDim.new(0, 7)
+
+local function selectTab(tabIndex)
+	ScrollingFrame2.CanvasPosition = Vector2.zero
+	Frame9.Visible = (tabIndex == 1)
+	Frame10.Visible = (tabIndex == 2)
+	Frame11.Visible = (tabIndex == 3)
+	for i, btn in ipairs({ TextButton8, TextButton9, TextButton10 }) do
+		if i == tabIndex then
+			btn.BackgroundColor3 = Color3.fromRGB(58, 98, 182)
+			btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		else
+			btn.BackgroundColor3 = Color3.fromRGB(32, 37, 50)
+			btn.TextColor3 = Color3.fromRGB(185, 195, 215)
+		end
+	end
+end
+
+TextButton8.MouseButton1Click:Connect(function() selectTab(1) end)
+TextButton9.MouseButton1Click:Connect(function() selectTab(2) end)
+TextButton10.MouseButton1Click:Connect(function() selectTab(3) end)
+
+local Frame12 = Instance.new("Frame")
+Frame12.Size = UDim2.new(1, 0, 0, 0)
+Frame12.AutomaticSize = Enum.AutomaticSize.Y
+Frame12.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+Frame12.BorderSizePixel = 0
+Frame12.LayoutOrder = 1
+Frame12.Parent = Frame9
+Instance.new("UICorner", Frame12).CornerRadius = UDim.new(0, 8)
+local UIPadding4 = Instance.new("UIPadding", Frame12)
+UIPadding4.PaddingTop = UDim.new(0, 8)
+UIPadding4.PaddingBottom = UDim.new(0, 8)
+UIPadding4.PaddingLeft = UDim.new(0, 8)
+UIPadding4.PaddingRight = UDim.new(0, 8)
+local UIListLayout6 = Instance.new("UIListLayout", Frame12)
+UIListLayout6.Padding = UDim.new(0, 6)
+UIListLayout6.SortOrder = Enum.SortOrder.LayoutOrder
+
+local TextLabel6 = Instance.new("TextLabel")
+TextLabel6.Size = UDim2.new(1, 0, 0, 18)
+TextLabel6.BackgroundTransparency = 1
+TextLabel6.Text = "Auto Farm & Sustained Auto Block"
+TextLabel6.TextColor3 = Color3.fromRGB(240, 245, 255)
+TextLabel6.Font = Enum.Font.GothamBold
+TextLabel6.TextSize = 13
+TextLabel6.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel6.LayoutOrder = 1
+TextLabel6.Parent = Frame12
+
+local TextLabel7 = Instance.new("TextLabel")
+TextLabel7.Size = UDim2.new(1, 0, 0, 0)
+TextLabel7.AutomaticSize = Enum.AutomaticSize.Y
+TextLabel7.BackgroundTransparency = 1
+TextLabel7.Text = "Holds guard continuously while facing threats (including Frieza), then drops guard to attack."
+TextLabel7.TextColor3 = Color3.fromRGB(165, 180, 205)
+TextLabel7.Font = Enum.Font.Gotham
+TextLabel7.TextSize = 11
+TextLabel7.TextWrapped = true
+TextLabel7.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel7.LayoutOrder = 2
+TextLabel7.Parent = Frame12
+
+local TextLabel8 = Instance.new("TextLabel")
+TextLabel8.Size = UDim2.new(1, 0, 0, 26)
+TextLabel8.BackgroundColor3 = Color3.fromRGB(20, 24, 33)
+TextLabel8.BorderSizePixel = 0
+TextLabel8.Text = "  Status: Ready (Frieza + Soldiers enabled)"
+TextLabel8.TextColor3 = Color3.fromRGB(190, 205, 230)
+TextLabel8.Font = Enum.Font.Gotham
+TextLabel8.TextSize = 11
+TextLabel8.TextTruncate = Enum.TextTruncate.AtEnd
+TextLabel8.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel8.LayoutOrder = 3
+TextLabel8.Parent = Frame12
+Instance.new("UICorner", TextLabel8).CornerRadius = UDim.new(0, 6)
+
+local function makeToggleRow(parent, layoutOrder, titleText, descText, initialOn, onToggle)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 44)
+	btn.BackgroundColor3 = Color3.fromRGB(32, 37, 49)
+	btn.BorderSizePixel = 0
+	btn.Text = ""
+	btn.AutoButtonColor = true
+	btn.LayoutOrder = layoutOrder
+	btn.Parent = parent
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+
+	local tLbl = Instance.new("TextLabel")
+	tLbl.Size = UDim2.new(1, -68, 0, 18)
+	tLbl.Position = UDim2.fromOffset(10, 5)
+	tLbl.BackgroundTransparency = 1
+	tLbl.Text = titleText
+	tLbl.TextColor3 = Color3.fromRGB(242, 246, 255)
+	tLbl.Font = Enum.Font.GothamBold
+	tLbl.TextSize = 12
+	tLbl.TextXAlignment = Enum.TextXAlignment.Left
+	tLbl.Parent = btn
+
+	local dLbl = Instance.new("TextLabel")
+	dLbl.Size = UDim2.new(1, -68, 0, 15)
+	dLbl.Position = UDim2.fromOffset(10, 23)
+	dLbl.BackgroundTransparency = 1
+	dLbl.Text = descText
+	dLbl.TextColor3 = Color3.fromRGB(160, 175, 200)
+	dLbl.Font = Enum.Font.Gotham
+	dLbl.TextSize = 10
+	dLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	dLbl.TextXAlignment = Enum.TextXAlignment.Left
+	dLbl.Parent = btn
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.fromOffset(46, 24)
+	track.Position = UDim2.new(1, -56, 0.5, -12)
+	track.BorderSizePixel = 0
+	track.Parent = btn
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(20, 20)
+	knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	knob.BorderSizePixel = 0
+	knob.Parent = track
+	Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+	local isOn = initialOn
+	local function paint()
+		if isOn then
+			track.BackgroundColor3 = Color3.fromRGB(46, 154, 92)
+			knob.Position = UDim2.fromOffset(24, 2)
+		else
+			track.BackgroundColor3 = Color3.fromRGB(66, 74, 92)
+			knob.Position = UDim2.fromOffset(2, 2)
+		end
+	end
+	paint()
+
+	btn.MouseButton1Click:Connect(function()
+		isOn = not isOn
+		paint()
+		onToggle(isOn)
+	end)
+end
+
+makeToggleRow(Frame12, 4, "Auto Farm", "Locks Frieza first, then Frieza Soldiers & checked NPCs.", false, function(v)
+	state.autoFarm = v
+	TextLabel5.Text = v and "FARMING" or "PAUSED"
+end)
+makeToggleRow(Frame12, 5, "Auto Block (Hold & Track)", "Holds guard while aiming at Frieza/threats.", false, function(v)
+	state.autoBlock = v
+end)
+makeToggleRow(Frame12, 6, "Auto Teleport", "Zero-CD Dex-style TP to focused target.", false, function(v)
+	state.autoTeleport = v
+end)
+makeToggleRow(Frame12, 7, "Auto Attack", "Equips Ki Blast to shoot, then unequips to Punch.", true, function(v)
+	state.autoAttack = v
+end)
+
+local paceBtn = Instance.new("TextButton")
+paceBtn.Size = UDim2.new(1, 0, 0, 36)
+paceBtn.BackgroundColor3 = Color3.fromRGB(54, 96, 160)
+paceBtn.BorderSizePixel = 0
+paceBtn.Text = "Attack Pace: Balanced (Recommended)"
+paceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+paceBtn.Font = Enum.Font.GothamBold
+paceBtn.TextSize = 12
+paceBtn.LayoutOrder = 8
+paceBtn.Parent = Frame12
+Instance.new("UICorner", paceBtn).CornerRadius = UDim.new(0, 7)
+
+local tpOnceBtn = Instance.new("TextButton")
+tpOnceBtn.Size = UDim2.new(1, 0, 0, 36)
+tpOnceBtn.BackgroundColor3 = Color3.fromRGB(52, 82, 138)
+tpOnceBtn.BorderSizePixel = 0
+tpOnceBtn.Text = "Teleport Once to Frieza / Target"
+tpOnceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+tpOnceBtn.Font = Enum.Font.GothamBold
+tpOnceBtn.TextSize = 12
+tpOnceBtn.LayoutOrder = 9
+tpOnceBtn.Parent = Frame12
+Instance.new("UICorner", tpOnceBtn).CornerRadius = UDim.new(0, 7)
+tpOnceBtn.MouseButton1Click:Connect(function()
+	local target, label = acquireFocusTarget()
+	if target and teleportToTarget(target) then
+		TextLabel8.Text = "  Status: TP -> " .. tostring(label)
+	else
+		TextLabel8.Text = "  Status: Waiting Frieza / Soldiers"
+	end
+end)
+
+local stopBtn = Instance.new("TextButton")
+stopBtn.Size = UDim2.new(1, 0, 0, 36)
+stopBtn.BackgroundColor3 = Color3.fromRGB(145, 46, 52)
+stopBtn.BorderSizePixel = 0
+stopBtn.Text = "Stop Auto Farm & Guard"
+stopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+stopBtn.Font = Enum.Font.GothamBold
+stopBtn.TextSize = 12
+stopBtn.LayoutOrder = 10
+stopBtn.Parent = Frame12
+Instance.new("UICorner", stopBtn).CornerRadius = UDim.new(0, 7)
+stopBtn.MouseButton1Click:Connect(function()
+	state.autoFarm = false
+	state.autoBlock = false
+	state.autoTeleport = false
+	lockedTarget = nil
+	lockedLabel = nil
+	TextLabel5.Text = "PAUSED"
+	TextLabel8.Text = "  Status: Stopped"
+end)
+
+local function makeChecklistCard(parent, layoutOrder, titleText, descText, items, storeTable)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+	card.BorderSizePixel = 0
+	card.LayoutOrder = layoutOrder
+	card.Parent = parent
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+	local pad = Instance.new("UIPadding", card)
+	pad.PaddingTop, pad.PaddingBottom, pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
+	local list = Instance.new("UIListLayout", card)
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local tLbl = Instance.new("TextLabel")
+	tLbl.Size = UDim2.new(1, 0, 0, 18)
+	tLbl.BackgroundTransparency = 1
+	tLbl.Text = titleText
+	tLbl.TextColor3 = Color3.fromRGB(240, 245, 255)
+	tLbl.Font = Enum.Font.GothamBold
+	tLbl.TextSize = 13
+	tLbl.TextXAlignment = Enum.TextXAlignment.Left
+	tLbl.LayoutOrder = 1
+	tLbl.Parent = card
+
+	local dLbl = Instance.new("TextLabel")
+	dLbl.Size = UDim2.new(1, 0, 0, 0)
+	dLbl.AutomaticSize = Enum.AutomaticSize.Y
+	dLbl.BackgroundTransparency = 1
+	dLbl.Text = descText
+	dLbl.TextColor3 = Color3.fromRGB(165, 180, 205)
+	dLbl.Font = Enum.Font.Gotham
+	dLbl.TextSize = 11
+	dLbl.TextWrapped = true
+	dLbl.TextXAlignment = Enum.TextXAlignment.Left
+	dLbl.LayoutOrder = 2
+	dLbl.Parent = card
+
+	for idx, item in ipairs(items) do
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 40)
+		row.BorderSizePixel = 0
+		row.Text = ""
+		row.LayoutOrder = 2 + idx
+		row.Parent = card
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.Size = UDim2.new(1, -16, 0, 17)
+		nameLbl.Position = UDim2.fromOffset(10, 4)
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.Font = Enum.Font.GothamBold
+		nameLbl.TextSize = 12
+		nameLbl.TextColor3 = Color3.fromRGB(248, 250, 255)
+		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+		nameLbl.Parent = row
+
+		local subLbl = Instance.new("TextLabel")
+		subLbl.Size = UDim2.new(1, -16, 0, 14)
+		subLbl.Position = UDim2.fromOffset(10, 22)
+		subLbl.BackgroundTransparency = 1
+		subLbl.Text = item.desc
+		subLbl.TextColor3 = Color3.fromRGB(190, 205, 230)
+		subLbl.Font = Enum.Font.Gotham
+		subLbl.TextSize = 10
+		subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		subLbl.TextXAlignment = Enum.TextXAlignment.Left
+		subLbl.Parent = row
+
+		local function refreshRow()
+			local checked = storeTable[item.key] == true
+			nameLbl.Text = (checked and "[x]  " or "[  ]  ") .. item.label
+			row.BackgroundColor3 = checked and Color3.fromRGB(38, 112, 74) or Color3.fromRGB(40, 45, 58)
+		end
+		refreshRow()
+
+		row.MouseButton1Click:Connect(function()
+			storeTable[item.key] = not storeTable[item.key]
+			refreshRow()
+		end)
+	end
+end
+
+makeChecklistCard(Frame9, 2, "Who to Attack (Checklist)", "Tap one or multiple targets (Frieza prioritized when present).", {
+	{ key = "Frieza", label = "Frieza (Boss)", desc = "Workspace.Namek.NPCs.Frieza (high priority)." },
+	{ key = "FriezaSoldiers", label = "Frieza Soldiers", desc = "Workspace.Namek.NPCs.FriezaSoldiers while waiting." },
+	{ key = "Bandits", label = "Bandits", desc = "Targets Bandits when spawned." },
+	{ key = "BioMen", label = "BioMen", desc = "Targets BioMen when spawned." },
+	{ key = "Goku", label = "Goku", desc = "Targets Goku when present in the map." },
+	{ key = "Dummies", label = "Training Dummies", desc = "Targets Wooden Training Dummies." },
+}, state.attackTargets)
+
+makeChecklistCard(Frame9, 3, "Kind of Attack (Checklist)", "Choose Ki Blast, Punch, or both.", {
+	{ key = "KiBlast", label = "Ki Blast", desc = "Equips 'Ki Blast' tool and fires at target." },
+	{ key = "Punch", label = "Punch", desc = "Unequips tool and punches target." },
+}, { KiBlast = true, Punch = true })
+
+makeChecklistCard(Frame9, 4, "Who to Auto Block Against (Checklist)", "Choose which bosses, mobs, NPCs, or players trigger Auto Block.", {
+	{ key = "Frieza", label = "Frieza (Boss)", desc = "Holds guard & tracks Frieza." },
+	{ key = "FriezaSoldiers", label = "Frieza Soldiers", desc = "Holds guard & tracks Frieza Soldiers." },
+	{ key = "Goku", label = "Goku (Boss)", desc = "Holds guard & tracks Goku while he is a threat." },
+	{ key = "Bandits", label = "Bandits", desc = "Holds guard & tracks nearby Bandits." },
+	{ key = "BioMen", label = "BioMen", desc = "Holds guard & tracks nearby BioMen." },
+	{ key = "Dummies", label = "Training Dummies", desc = "Holds guard near Training Dummies." },
+	{ key = "Players", label = "Other Players", desc = "Holds guard & tracks nearby players." },
+}, state.blockTargets)
+
+-- Others Tab
+local Frame24 = Instance.new("Frame")
+Frame24.Size = UDim2.new(1, 0, 0, 0)
+Frame24.AutomaticSize = Enum.AutomaticSize.Y
+Frame24.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+Frame24.BorderSizePixel = 0
+Frame24.LayoutOrder = 1
+Frame24.Parent = Frame10
+Instance.new("UICorner", Frame24).CornerRadius = UDim.new(0, 8)
+local p24 = Instance.new("UIPadding", Frame24)
+p24.PaddingTop, p24.PaddingBottom, p24.PaddingLeft, p24.PaddingRight = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
+Instance.new("UIListLayout", Frame24).Padding = UDim.new(0, 6)
+
+local TextLabel45 = Instance.new("TextLabel")
+TextLabel45.Size = UDim2.new(1, 0, 0, 18)
+TextLabel45.BackgroundTransparency = 1
+TextLabel45.Text = "Boosts & Rewards"
+TextLabel45.TextColor3 = Color3.fromRGB(240, 245, 255)
+TextLabel45.Font = Enum.Font.GothamBold
+TextLabel45.TextSize = 13
+TextLabel45.TextXAlignment = Enum.TextXAlignment.Left
+TextLabel45.Parent = Frame24
+
+local TextButton29 = Instance.new("TextButton")
+TextButton29.Size = UDim2.new(1, 0, 0, 36)
+TextButton29.BackgroundColor3 = Color3.fromRGB(165, 112, 32)
+TextButton29.BorderSizePixel = 0
+TextButton29.Text = "get 200% boost weight"
+TextButton29.TextColor3 = Color3.fromRGB(255, 255, 255)
+TextButton29.Font = Enum.Font.GothamBold
+TextButton29.TextSize = 12
+TextButton29.Parent = Frame24
+Instance.new("UICorner", TextButton29).CornerRadius = UDim.new(0, 7)
+
+local Frame25 = Instance.new("Frame")
+Frame25.Size = UDim2.new(1, 0, 0, 0)
+Frame25.AutomaticSize = Enum.AutomaticSize.Y
+Frame25.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+Frame25.BorderSizePixel = 0
+Frame25.LayoutOrder = 2
+Frame25.Parent = Frame10
+Instance.new("UICorner", Frame25).CornerRadius = UDim.new(0, 8)
+local p25 = Instance.new("UIPadding", Frame25)
+p25.PaddingTop, p25.PaddingBottom, p25.PaddingLeft, p25.PaddingRight = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
+local l25 = Instance.new("UIListLayout", Frame25)
+l25.Padding, l25.SortOrder = UDim.new(0, 6), Enum.SortOrder.LayoutOrder
+
+local t48 = Instance.new("TextLabel")
+t48.Size = UDim2.new(1, 0, 0, 18)
+t48.BackgroundTransparency = 1
+t48.Text = "No Lag & Utility"
+t48.TextColor3 = Color3.fromRGB(240, 245, 255)
+t48.Font = Enum.Font.GothamBold
+t48.TextSize = 13
+t48.TextXAlignment = Enum.TextXAlignment.Left
+t48.LayoutOrder = 1
+t48.Parent = Frame25
+
+makeToggleRow(Frame25, 2, "Anti-Lag (Boost FPS)", "Disables particles/trails and smooths materials.", false, function(v) state.antiLag = v end)
+makeToggleRow(Frame25, 3, "Anti-AFK", "Prevents idle kick.", true, function(v) state.antiAFK = v end)
+makeToggleRow(Frame25, 4, "No Clip", "Walk through walls while enabled.", false, function(v) state.noClip = v end)
+makeToggleRow(Frame25, 5, "Anti-Stun / Anti-Ragdoll", "Recovers from knockdowns/sit states.", false, function(v) state.antiStun = v end)
+
+-- Credits Tab
+local Frame34 = Instance.new("Frame")
+Frame34.Size = UDim2.new(1, 0, 0, 0)
+Frame34.AutomaticSize = Enum.AutomaticSize.Y
+Frame34.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+Frame34.BorderSizePixel = 0
+Frame34.LayoutOrder = 1
+Frame34.Parent = Frame11
+Instance.new("UICorner", Frame34).CornerRadius = UDim.new(0, 8)
+local p34 = Instance.new("UIPadding", Frame34)
+p34.PaddingTop, p34.PaddingBottom, p34.PaddingLeft, p34.PaddingRight = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
+local l34 = Instance.new("UIListLayout", Frame34)
+l34.Padding, l34.SortOrder = UDim.new(0, 6), Enum.SortOrder.LayoutOrder
+
+local t58 = Instance.new("TextLabel")
+t58.Size = UDim2.new(1, 0, 0, 18)
+t58.BackgroundTransparency = 1
+t58.Text = "Satou script - Like & Subscribe"
+t58.TextColor3 = Color3.fromRGB(240, 245, 255)
+t58.Font = Enum.Font.GothamBold
+t58.TextSize = 13
+t58.TextXAlignment = Enum.TextXAlignment.Left
+t58.LayoutOrder = 1
+t58.Parent = Frame34
+
+local t60 = Instance.new("TextLabel")
+t60.Size = UDim2.new(1, 0, 0, 26)
+t60.BackgroundColor3 = Color3.fromRGB(20, 24, 33)
+t60.BorderSizePixel = 0
+t60.Text = "  https://www.youtube.com/@nah-i8q"
+t60.TextColor3 = Color3.fromRGB(185, 200, 225)
+t60.Font = Enum.Font.Gotham
+t60.TextSize = 11
+t60.TextXAlignment = Enum.TextXAlignment.Left
+t60.LayoutOrder = 2
+t60.Parent = Frame34
+Instance.new("UICorner", t60).CornerRadius = UDim.new(0, 6)
+
+TextButton.MouseButton1Click:Connect(function()
+	pcall(function() setclipboard("https://www.youtube.com/@nah-i8q") end)
+	TextLabel3.Text = "Link copied! Paste into your browser."
+	TextButton.Text = "Copied!"
+	task.delay(2, function() TextButton.Text = "Copy Channel Link" end)
+end)
+
+TextButton2.MouseButton1Click:Connect(function()
+	TextButton2.Text = "Subbed!"
+	TextButton2.BackgroundColor3 = Color3.fromRGB(38, 112, 74)
+	TextLabel3.Text = "Thanks for liking & subscribing to @nah-i8q!"
+end)
+
+TextButton4.MouseButton1Click:Connect(function()
+	WarningAgreementFrame.Visible = false
+	HubWindow.Position = UDim2.fromOffset(24, 70)
+	HubWindow.Visible = true
+	applyMobileLayout()
+end)
+
+TextButton6.MouseButton1Click:Connect(function()
+	local collapsed = BodyFrame.Visible
+	BodyFrame.Visible = not collapsed
+	TextButton6.Text = collapsed and "+" or "-"
+	HubWindow.Size = collapsed and UDim2.fromOffset(290, 42) or UDim2.fromOffset(290, 220)
+end)
+
+TextButton7.MouseButton1Click:Connect(function()
+	SatouBubble.Position = UDim2.fromOffset(24, 70)
+	HubWindow.Visible = false
+	SatouBubble.Visible = true
+end)
+
+SatouBubble.MouseButton1Click:Connect(function()
+	SatouBubble.Visible = false
+	HubWindow.Visible = true
+end)
+
+-- Touch + Mouse dragging for HubWindow & SatouBubble
+local function makeDraggable(handle, target)
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragInput, dragStart, startPos = true, input, input.Position, target.Position
+		end
+	end)
+	handle.InputChanged:Connect(function(input)
+		if (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) and not dragInput then
+			dragInput = input
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput then
+			dragging, dragInput = false, nil
+		end
+	end)
+end
+makeDraggable(Frame2, WarningAgreementFrame)
+makeDraggable(TopBar, HubWindow)
+makeDraggable(SatouBubble, SatouBubble)
+
+-- Zero-cooldown Heartbeat focus loop
+RunService.Heartbeat:Connect(function()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 then return end
+
+	if state.antiStun then
+		hum.Sit = false
+		hum.PlatformStand = false
+	end
+
+	if state.noClip then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then part.CanCollide = false end
+		end
+	end
+
+	if state.autoFarm or state.autoTeleport then
+		local target, label = acquireFocusTarget()
+		if target then
+			if state.autoTeleport or state.autoFarm then
+				teleportToTarget(target)
+			end
+			local tHum = target:FindFirstChildOfClass("Humanoid")
+			local hp = tHum and math.floor(tHum.Health) or 0
+			TextLabel8.Text = string.format("  Status: Focus %s (HP:%d)", tostring(label), hp)
+		else
+			TextLabel8.Text = "  Status: Waiting Frieza / Soldiers"
+		end
+	end
+
+	if state.autoBlock then
+		local threatened, src = hasBlockThreat()
+		if threatened then
+			TextLabel8.Text = "  Status: Guarding vs " .. tostring(src)
+		end
+	end
+end)
+
+selectTab(1)
