@@ -1,0 +1,1874 @@
+-- Satou Hub (Rebuilt Full Client Implementation)
+-- Frieza & FriezaSoldiers priority + complete UI & utility handlers
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- Remote references (safe lookup with WaitForChild fallbacks)
+local Moves = ReplicatedStorage:FindFirstChild("Moves")
+local KiRemote = nil
+local MeleeRemote = nil
+local DialogueRemote = nil
+
+if Moves then
+	local Ki = Moves:FindFirstChild("Ki")
+	if Ki then
+		local lastMoves = Ki:FindFirstChild("lastMoves")
+		if lastMoves then
+			KiRemote = lastMoves:FindFirstChild("Remote")
+		end
+	end
+	local Melee = Moves:FindFirstChild("Melee")
+	if Melee then
+		MeleeRemote = Melee:FindFirstChild("Remote")
+	end
+end
+
+local World = ReplicatedStorage:FindFirstChild("World")
+if World then
+	local Dialogue = World:FindFirstChild("Dialogue")
+	if Dialogue then
+		DialogueRemote = Dialogue:FindFirstChild("Remote")
+	end
+end
+
+-- Guarded cleanup of existing GUI
+local existingGui = PlayerGui:FindFirstChild("SatouHubGui")
+if existingGui then
+	existingGui:Destroy()
+end
+
+-- Workspace NPC paths & focus config
+local FRIEZA_PATH = { "Namek", "NPCs", "Frieza" }
+local FRIEZA_SOLDIERS_PATH = { "Namek", "NPCs", "FriezaSoldiers" }
+local GINYU_PATH = { "Namek", "NPCs", "Ginyu" }
+local TP_OFFSET = CFrame.new(0, 0, 2.0)
+
+local ATTACK_PACES = {
+	{ name = "HYPER (Max Speed)", delay = 0.01 },
+	{ name = "Turbo", delay = 0.03 },
+	{ name = "Balanced", delay = 0.10 },
+}
+local currentPaceIndex = 1
+
+local HubState = {
+	autoFarm = false,
+	autoBlock = false,
+	autoTeleport = false,
+	autoAttack = true,
+	autoKiBlastFast = false,
+	autoPunchFast = false,
+	bossOrbit = false,
+	autoLockOn = true,
+	cameraFocusOnBoss = true,
+	orbitRadius = 48,
+	orbitSpeed = 1.65,
+	orbitHeight = 8,
+	orbitTargets = {
+		Frieza = true,
+		Ginyu = false,
+		FriezaSoldiers = false,
+		Goku = false,
+		Bandits = false,
+		BioMen = false,
+	},
+	antiLag = false,
+	antiAFK = true,
+	noClip = false,
+	antiStun = false,
+	attackTargets = {
+		Frieza = true,
+		Ginyu = true,
+		FriezaSoldiers = true,
+		Bandits = true,
+		BioMen = true,
+		Goku = false,
+		Dummies = false,
+	},
+	attackKinds = {
+		KiBlast = true,
+		Punch = true,
+	},
+	blockTargets = {
+		Frieza = true,
+		Ginyu = true,
+		FriezaSoldiers = true,
+		Goku = true,
+		Bandits = true,
+		BioMen = true,
+		Dummies = false,
+		Players = true,
+	},
+}
+
+local lockedTarget = nil
+local lockedLabel = nil
+local lastAttackTime = 0
+local kiBurstCount = 0
+local kiCooldownUntil = 0
+local KI_BURST_LIMIT = 14
+local KI_COOLDOWN_DURATION = 1.35
+
+local function resolveWorkspacePath(parts)
+	local curr = Workspace
+	for _, name in ipairs(parts) do
+		if not curr then return nil end
+		curr = curr:FindFirstChild(name)
+	end
+	return curr
+end
+
+local function isAliveNPC(obj)
+	if not obj or not obj.Parent or not obj:IsDescendantOf(Workspace) then
+		return false
+	end
+	local hum = obj:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health <= 0 then
+		return false
+	end
+	return true
+end
+
+local function getDexTargetCFrame(obj)
+	if not obj or not obj.Parent then return nil end
+	if obj:IsA("BasePart") then return obj.CFrame end
+	if obj:IsA("Model") then
+		local okBox, boxCF = pcall(function()
+			local cf = obj:GetBoundingBox()
+			return cf
+		end)
+		if okBox and boxCF then return boxCF end
+		local okPivot, pivotCF = pcall(function()
+			return obj:GetPivot()
+		end)
+		if okPivot and pivotCF then return pivotCF end
+	end
+	if obj:IsA("PVInstance") then
+		local okPivot, pivotCF = pcall(function()
+			return obj:GetPivot()
+		end)
+		if okPivot and pivotCF then return pivotCF end
+	end
+	local part = obj:FindFirstChildWhichIsA("BasePart", true)
+	return part and part.CFrame or nil
+end
+
+local function getFriezaNPC()
+	local frieza = resolveWorkspacePath(FRIEZA_PATH)
+	if frieza and isAliveNPC(frieza) then
+		return frieza
+	end
+	return nil
+end
+
+local function getGinyuNPC()
+	local ginyu = resolveWorkspacePath(GINYU_PATH)
+	if ginyu and isAliveNPC(ginyu) then
+		return ginyu
+	end
+	return findFallbackNPC("ginyu")
+end
+
+local function getFriezaSoldiers()
+	local list = {}
+	local folder = resolveWorkspacePath(FRIEZA_SOLDIERS_PATH)
+	if folder then
+		for _, child in ipairs(folder:GetChildren()) do
+			if (child:IsA("Model") or child:IsA("BasePart")) and isAliveNPC(child) then
+				table.insert(list, child)
+			end
+		end
+	end
+	return list
+end
+
+local function findFallbackNPC(keyword)
+	local lowerKey = string.lower(keyword)
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		if (desc:IsA("Model") or desc:IsA("BasePart")) and string.find(string.lower(desc.Name), lowerKey) and isAliveNPC(desc) then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function acquireFocusTarget()
+	if HubState.attackTargets.Frieza then
+		local frieza = getFriezaNPC()
+		if frieza then
+			lockedTarget = frieza
+			lockedLabel = "Frieza"
+			return frieza, "Frieza"
+		end
+	end
+
+	if lockedTarget and isAliveNPC(lockedTarget) then
+		return lockedTarget, lockedLabel or lockedTarget.Name
+	end
+	lockedTarget = nil
+	lockedLabel = nil
+
+	if HubState.attackTargets.Ginyu then
+		local ginyu = getGinyuNPC()
+		if ginyu then
+			lockedTarget = ginyu
+			lockedLabel = "Ginyu"
+			return ginyu, "Ginyu"
+		end
+	end
+
+	if HubState.attackTargets.FriezaSoldiers then
+		local soldiers = getFriezaSoldiers()
+		if #soldiers > 0 then
+			lockedTarget = soldiers[1]
+			lockedLabel = "FriezaSoldier"
+			return soldiers[1], "FriezaSoldier"
+		end
+	end
+
+	if HubState.attackTargets.Bandits then
+		local t = findFallbackNPC("bandit")
+		if t then lockedTarget, lockedLabel = t, "Bandits"; return t, "Bandits" end
+	end
+	if HubState.attackTargets.BioMen then
+		local t = findFallbackNPC("bioman")
+		if t then lockedTarget, lockedLabel = t, "BioMen"; return t, "BioMen" end
+	end
+	if HubState.attackTargets.Goku then
+		local t = findFallbackNPC("goku")
+		if t then lockedTarget, lockedLabel = t, "Goku"; return t, "Goku" end
+	end
+	if HubState.attackTargets.Dummies then
+		local t = findFallbackNPC("dummy")
+		if t then lockedTarget, lockedLabel = t, "Dummies"; return t, "Dummies" end
+	end
+	return nil, nil
+end
+
+local function hasBlockThreat()
+	if HubState.blockTargets.Frieza and getFriezaNPC() then return true, "Frieza" end
+	if HubState.blockTargets.Ginyu and getGinyuNPC() then return true, "Ginyu" end
+	if HubState.blockTargets.FriezaSoldiers and #getFriezaSoldiers() > 0 then return true, "FriezaSoldiers" end
+	if HubState.blockTargets.Goku and findFallbackNPC("goku") then return true, "Goku" end
+	if HubState.blockTargets.Bandits and findFallbackNPC("bandit") then return true, "Bandits" end
+	if HubState.blockTargets.BioMen and findFallbackNPC("bioman") then return true, "BioMen" end
+	if HubState.blockTargets.Dummies and findFallbackNPC("dummy") then return true, "Dummies" end
+	if HubState.blockTargets.Players then
+		local myChar = LocalPlayer.Character
+		local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character then
+				local pHRP = plr.Character:FindFirstChild("HumanoidRootPart")
+				if pHRP and (not myHRP or (pHRP.Position - myHRP.Position).Magnitude <= 35) then
+					return true, plr.Name
+				end
+			end
+		end
+	end
+	return false, nil
+end
+
+local orbitAngle = 0
+local lastOrbitKiTime = 0
+local ORBIT_KI_INTERVAL = 0.22 -- decent, steady Ki blast cadence
+
+local function clearOrbitState()
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		pcall(function()
+			hrp.Anchored = false
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end)
+	end
+end
+
+local function getOrbitBossTarget()
+	local order = {
+		{ key = "Frieza", getter = getFriezaNPC, label = "Frieza" },
+		{ key = "Ginyu", getter = getGinyuNPC, label = "Ginyu" },
+		{ key = "Goku", getter = function() return findFallbackNPC("goku") end, label = "Goku" },
+		{ key = "FriezaSoldiers", getter = function()
+			local list = getFriezaSoldiers()
+			return list[1]
+		end, label = "FriezaSoldier" },
+		{ key = "Bandits", getter = function() return findFallbackNPC("bandit") end, label = "Bandits" },
+		{ key = "BioMen", getter = function() return findFallbackNPC("bioman") end, label = "BioMen" },
+	}
+	for _, entry in ipairs(order) do
+		if HubState.orbitTargets[entry.key] then
+			local npc = entry.getter()
+			if npc and isAliveNPC(npc) then
+				return npc, entry.label
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function fireOrbitKiBlast(target)
+	local now = os.clock()
+	if now - lastOrbitKiTime < ORBIT_KI_INTERVAL then
+		return
+	end
+	lastOrbitKiTime = now
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	if char and hum and backpack then
+		local kiTool = char:FindFirstChild("Ki Blast") or backpack:FindFirstChild("Ki Blast")
+		if kiTool then
+			pcall(function()
+				if kiTool.Parent == backpack then
+					hum:EquipTool(kiTool)
+				end
+				kiTool:Activate()
+			end)
+		end
+	end
+
+	triggerKiBlastSignal(0.18)
+
+	if KiRemote and KiRemote:IsA("RemoteEvent") then
+		pcall(function()
+			local targetCF = getDexTargetCFrame(target)
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local aimPos = targetCF and targetCF.Position or Vector3.zero
+			if hrp then
+				KiRemote:FireServer(aimPos, hrp.Position)
+			else
+				KiRemote:FireServer(aimPos)
+			end
+		end)
+	end
+end
+
+local lastLockedTarget = nil
+local lastLockAttempt = 0
+local LOCK_RECLICK_INTERVAL = 2.6
+
+local function findLockButton()
+	local lockGui = PlayerGui:FindFirstChild("LockOnGui")
+	if lockGui then
+		local direct = lockGui:FindFirstChild("Lock")
+		if direct and direct:IsA("GuiButton") then
+			return direct
+		end
+		for _, desc in ipairs(lockGui:GetDescendants()) do
+			if desc:IsA("GuiButton") then
+				return desc
+			end
+		end
+	end
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui.Name ~= "SatouHubGui" then
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("GuiButton") then
+					local nameLower = string.lower(desc.Name)
+					local textLower = string.lower(tostring(desc.Text or ""))
+					if nameLower == "lock" or nameLower == "lockon" or nameLower == "lock_on"
+						or textLower == "lock" or string.find(nameLower, "lockon") or string.find(textLower, "lock on") then
+						return desc
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function resetLockState()
+	lastLockedTarget = nil
+	lastLockAttempt = 0
+end
+
+local function isLockActive()
+	local lockGui = PlayerGui:FindFirstChild("LockOnGui")
+	if not lockGui then return false end
+	for _, desc in ipairs(lockGui:GetDescendants()) do
+		if desc:IsA("GuiObject") and desc.Visible then
+			local lower = string.lower(desc.Name)
+			if lower ~= "lock" and (string.find(lower, "indicator") or string.find(lower, "reticle") or string.find(lower, "dot") or string.find(lower, "target") or string.find(lower, "marker")) then
+				return true
+			end
+		end
+	end
+	local lockBtn = lockGui:FindFirstChild("Lock")
+	if lockBtn and lockBtn:IsA("TextButton") then
+		local txt = string.lower(tostring(lockBtn.Text or ""))
+		if string.find(txt, "unlock") or string.find(txt, "locked") or string.find(txt, "on") then
+			return true
+		end
+	end
+	return false
+end
+
+local function fireSignalOnce(signal)
+	if not signal then return false end
+	local fired = false
+	if typeof(getconnections) == "function" then
+		local ok, conns = pcall(getconnections, signal)
+		if ok and type(conns) == "table" and #conns > 0 then
+			for _, conn in ipairs(conns) do
+				if conn and conn.Function then
+					pcall(conn.Function)
+					fired = true
+				end
+			end
+			if fired then return true end
+		end
+	end
+	if typeof(firesignal) == "function" then
+		local ok = pcall(firesignal, signal)
+		if ok then return true end
+		end
+	return false
+end
+
+local function triggerGameLockOn(target, force)
+	if not HubState.autoLockOn then
+		resetLockState()
+		return
+	end
+	if not target or not isAliveNPC(target) then
+		lastLockedTarget = nil
+		return
+	end
+
+	local now = os.clock()
+	local targetChanged = (target ~= lastLockedTarget)
+	local active = isLockActive()
+
+	-- If already locked onto the same target, do NOT click Lock again (clicking toggles it OFF)
+	if not force and not targetChanged and active then
+		return
+	end
+	if not force and not targetChanged and (now - lastLockAttempt < LOCK_RECLICK_INTERVAL) then
+		return
+	end
+
+	local lockBtn = findLockButton()
+	if lockBtn then
+		-- If switching targets while already locked, click once to unlock, then re-lock
+		if targetChanged and active then
+			local firedOff = fireSignalOnce(lockBtn.Activated)
+			if not firedOff then
+				local firedDown = fireSignalOnce(lockBtn.MouseButton1Down)
+				if not firedDown then fireSignalOnce(lockBtn.MouseButton1Click) end
+			end
+			task.wait(0.08)
+		end
+
+		lastLockedTarget = target
+		lastLockAttempt = now
+
+		-- Exact path from debugger: PlayerGui.LockOnGui.Lock (Activated: 2, Click: 0, Down: 1)
+		local firedAct = fireSignalOnce(lockBtn.Activated)
+		if not firedAct then
+			local firedDown = fireSignalOnce(lockBtn.MouseButton1Down)
+			if not firedDown then
+				fireSignalOnce(lockBtn.MouseButton1Click)
+			end
+		end
+	else
+		local cam = Workspace.CurrentCamera
+		local targetCF = getDexTargetCFrame(target)
+		local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if cam and targetCF and hrp then
+			pcall(function()
+				local camPos = hrp.Position + Vector3.new(0, 4.5, 0) - (targetCF.Position - hrp.Position).Unit * 10
+				cam.CameraType = Enum.CameraType.Custom
+				cam.CFrame = CFrame.lookAt(camPos, targetCF.Position)
+			end)
+		end
+	end
+end
+
+local function focusCameraOnTarget(target, dt)
+	if not HubState.cameraFocusOnBoss or not target then return end
+	local cam = Workspace.CurrentCamera
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local targetCF = getDexTargetCFrame(target)
+	if not cam or not hrp or not targetCF then return end
+
+	local targetPos = targetCF.Position
+	local toTarget = targetPos - hrp.Position
+	if toTarget.Magnitude < 0.05 then return end
+	local dir = toTarget.Unit
+
+	-- Place camera slightly behind/above HRP looking straight at the boss so Ki blasts stay on-screen
+	local camDist = math.clamp(HubState.orbitRadius * 0.35, 12, 26)
+	local desiredPos = hrp.Position - dir * camDist + Vector3.new(0, 5.5, 0)
+	local desiredCF = CFrame.lookAt(desiredPos, targetPos)
+
+	pcall(function()
+		cam.CameraType = Enum.CameraType.Scriptable
+		local alpha = math.clamp((dt or 0.03) * 14, 0, 1)
+		cam.CFrame = cam.CFrame:Lerp(desiredCF, alpha)
+	end)
+end
+
+local function releaseCameraFocus()
+	local cam = Workspace.CurrentCamera
+	if cam and cam.CameraType == Enum.CameraType.Scriptable then
+		pcall(function()
+			cam.CameraType = Enum.CameraType.Custom
+		end)
+	end
+end
+
+local function stepBossOrbit(dt, target)
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hrp or not hum or not target then return end
+
+	local targetCF = getDexTargetCFrame(target)
+	if not targetCF then return end
+
+	orbitAngle = (orbitAngle + dt * HubState.orbitSpeed) % (math.pi * 2)
+	local center = targetCF.Position
+	local radius = HubState.orbitRadius
+	local orbitPos = Vector3.new(
+		center.X + math.cos(orbitAngle) * radius,
+		center.Y + HubState.orbitHeight,
+		center.Z + math.sin(orbitAngle) * radius
+	)
+	local lookCF = CFrame.lookAt(orbitPos, center)
+
+	pcall(function()
+		hum.PlatformStand = false
+		hum.Sit = false
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				part.CanCollide = false
+				part.AssemblyLinearVelocity = Vector3.zero
+				part.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+		hrp.Anchored = false
+		hrp.CFrame = lookCF
+		char:PivotTo(lookCF)
+	end)
+
+	triggerGameLockOn(target, false)
+	fireOrbitKiBlast(target)
+end
+
+local function teleportToTarget(target)
+	if HubState.bossOrbit then return false end
+	local char = LocalPlayer.Character
+	local targetCF = getDexTargetCFrame(target)
+	if not char or not targetCF then return false end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local destPos = (targetCF * TP_OFFSET).Position
+	local lookCF = CFrame.lookAt(destPos, Vector3.new(targetCF.Position.X, destPos.Y, targetCF.Position.Z))
+	pcall(function()
+		if hrp and hrp:IsA("BasePart") then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+			hrp.CFrame = lookCF
+		end
+		char:PivotTo(lookCF)
+	end)
+	return true
+end
+
+local lastKiSignalTime = 0
+local lastPunchSignalTime = 0
+
+local function fireSignalList(signal, ...)
+	if not signal then return false end
+	local firedAny = false
+	if typeof(getconnections) == "function" then
+		local ok, conns = pcall(getconnections, signal)
+		if ok and type(conns) == "table" and #conns > 0 then
+			for _, conn in ipairs(conns) do
+				if conn and conn.Function then
+					pcall(conn.Function, ...)
+					firedAny = true
+				end
+			end
+			return firedAny
+		end
+	end
+	if typeof(firesignal) == "function" then
+		local ok = pcall(firesignal, signal, ...)
+		if ok then return true end
+	end
+	return false
+end
+
+local function getFireHintButton()
+	local kiGui = PlayerGui:FindFirstChild("KiBlastGui")
+	if kiGui then
+		local btn = kiGui:FindFirstChild("FireHint", true)
+		if btn and btn:IsA("GuiButton") then
+			return btn
+		end
+	end
+	for _, g in ipairs(PlayerGui:GetChildren()) do
+		if g.Name ~= "SatouHubGui" and g.Name ~= "KiBtnDebugger" then
+			local btn = g:FindFirstChild("FireHint", true)
+			if btn and btn:IsA("GuiButton") then
+				return btn
+			end
+		end
+	end
+	return nil
+end
+
+local function triggerKiBlastSignal(minGap)
+	local now = os.clock()
+	local gap = minGap or 0.085
+	if now - lastKiSignalTime < gap then
+		return false
+	end
+	lastKiSignalTime = now
+
+	local fireHint = getFireHintButton()
+	local fired = false
+	if fireHint then
+		if fireSignalList(fireHint.Activated) then fired = true end
+		if fireSignalList(fireHint.MouseButton1Down) then fired = true end
+		if fireSignalList(fireHint.InputBegan, {
+			UserInputType = Enum.UserInputType.Touch,
+			UserInputState = Enum.UserInputState.Begin,
+		}) then
+			fired = true
+		end
+	end
+
+	-- Also activate equipped Ki tool directly if present
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	if char and hum and backpack then
+		local kiTool = char:FindFirstChild("Ki Blast") or backpack:FindFirstChild("Ki Blast")
+		if kiTool then
+			pcall(function()
+				if kiTool.Parent == backpack then
+					hum:EquipTool(kiTool)
+				end
+				kiTool:Activate()
+			end)
+			fired = true
+		end
+	end
+	return fired
+end
+
+local function triggerPunchSignal(minGap)
+	local now = os.clock()
+	local gap = minGap or 0.075
+	if now - lastPunchSignalTime < gap then
+		return false
+	end
+	lastPunchSignalTime = now
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function() hum:UnequipTools() end)
+	end
+
+	-- Fire Tool/GuiButton punch signals without simulating mouse clicks on mobile
+	local fired = false
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui.Name ~= "SatouHubGui" and gui.Name ~= "KiBtnDebugger" then
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("GuiButton") then
+					local lower = string.lower(desc.Name)
+					if string.find(lower, "punch") or string.find(lower, "melee") or string.find(lower, "attack") then
+						if fireSignalList(desc.Activated) then fired = true end
+						if fireSignalList(desc.MouseButton1Click) then fired = true end
+					end
+				end
+			end
+		end
+		if fired then break end
+	end
+	return fired
+end
+
+-- Client-side Auto Attack: Ki spam burst -> cooldown -> rapid punch spam
+local function performAutoAttack(target)
+	local now = os.clock()
+	local pace = ATTACK_PACES[currentPaceIndex] or ATTACK_PACES[1]
+	if now - lastAttackTime < pace.delay then
+		return
+	end
+	lastAttackTime = now
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	if not char or not hum or not backpack then return end
+
+	local doKi = HubState.attackKinds.KiBlast
+	local doPunch = HubState.attackKinds.Punch
+	if not doKi and not doPunch then return end
+
+	local kiOnCooldown = now < kiCooldownUntil
+	local chosenKi = false
+
+	if doKi and doPunch then
+		if not kiOnCooldown then
+			chosenKi = true
+		else
+			chosenKi = false
+		end
+	elseif doKi then
+		chosenKi = true
+	else
+		chosenKi = false
+	end
+
+	if chosenKi then
+		local kiTool = char:FindFirstChild("Ki Blast") or backpack:FindFirstChild("Ki Blast")
+		if kiTool then
+			pcall(function()
+				if kiTool.Parent == backpack then
+					hum:EquipTool(kiTool)
+				end
+				kiTool:Activate()
+			end)
+		end
+		triggerKiBlastSignal(0.085)
+		if KiRemote and KiRemote:IsA("RemoteEvent") then
+			pcall(function()
+				local targetCF = getDexTargetCFrame(target)
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				local originPos = HubState.bossOrbit and (hrp and hrp.Position) or (hrp and hrp.Position)
+				local aimPos = targetCF and targetCF.Position or Vector3.zero
+				if originPos then
+					KiRemote:FireServer(aimPos, originPos)
+				else
+					KiRemote:FireServer(aimPos)
+				end
+			end)
+		end
+		kiBurstCount += 1
+		if kiBurstCount >= KI_BURST_LIMIT then
+			kiBurstCount = 0
+			kiCooldownUntil = now + KI_COOLDOWN_DURATION
+		end
+	else
+		pcall(function()
+			hum:UnequipTools()
+		end)
+		triggerPunchSignal(0.075)
+		if MeleeRemote and MeleeRemote:IsA("RemoteEvent") then
+			pcall(function()
+				MeleeRemote:FireServer()
+			end)
+		end
+	end
+end
+
+local lastStandaloneKiTime = 0
+local lastStandalonePunchTime = 0
+
+local function runStandaloneKiBlastFast(target)
+	local now = os.clock()
+	if now - lastStandaloneKiTime < 0.08 then return end
+	lastStandaloneKiTime = now
+
+	local fired = triggerKiBlastSignal(0.075)
+	if KiRemote and KiRemote:IsA("RemoteEvent") then
+		pcall(function()
+			local targetCF = target and getDexTargetCFrame(target)
+			local cam = Workspace.CurrentCamera
+			local pos = targetCF and targetCF.Position or (cam and (cam.CFrame.Position + cam.CFrame.LookVector * 60) or Vector3.zero)
+			local char = LocalPlayer.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				local originPos = HubState.bossOrbit and (hrp and hrp.Position) or (hrp and hrp.Position)
+				if originPos then
+					KiRemote:FireServer(pos, originPos)
+				else
+					KiRemote:FireServer(pos)
+				end
+		end)
+		fired = true
+	end
+	return fired
+end
+
+local function runStandalonePunchFast()
+	local now = os.clock()
+	if now - lastStandalonePunchTime < 0.075 then return end
+	lastStandalonePunchTime = now
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum then return end
+
+	pcall(function()
+		hum:UnequipTools()
+	end)
+	triggerPunchSignal(0.075)
+	if MeleeRemote and MeleeRemote:IsA("RemoteEvent") then
+		pcall(function()
+			MeleeRemote:FireServer()
+		end)
+	end
+end
+
+-- Anti-Lag toggle implementation
+local function applyAntiLag(enabled)
+	if not enabled then return end
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 9e9
+		for _, v in ipairs(Lighting:GetDescendants()) do
+			if v:IsA("BlurEffect") or v:IsA("SunRaysEffect") or v:IsA("ColorCorrectionEffect") or v:IsA("BloomEffect") or v:IsA("DepthOfFieldEffect") then
+				v.Enabled = false
+			end
+		end
+		for _, v in ipairs(Workspace:GetDescendants()) do
+			if v:IsA("ParticleEmitter") or v:IsA("Trail") or v:IsA("Smoke") or v:IsA("Fire") or v:IsA("Sparkles") then
+				v.Enabled = false
+			elseif v:IsA("Decal") or v:IsA("Texture") then
+				v.Transparency = 1
+			elseif v:IsA("BasePart") and not v:IsDescendantOf(LocalPlayer.Character or Instance.new("Folder")) then
+				v.Material = Enum.Material.SmoothPlastic
+				v.Reflectance = 0
+			end
+		end
+	end)
+end
+
+-- Anti-AFK
+LocalPlayer.Idled:Connect(function()
+	if not HubState.antiAFK then return end
+	VirtualUser:CaptureController()
+	VirtualUser:ClickButton2(Vector2.zero)
+end)
+
+-- ============================================================
+-- GUI CONSTRUCTION
+-- ============================================================
+local SatouHubGui = Instance.new("ScreenGui")
+SatouHubGui.Name = "SatouHubGui"
+SatouHubGui.ResetOnSpawn = false
+SatouHubGui.IgnoreGuiInset = true
+SatouHubGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+SatouHubGui.Parent = PlayerGui
+
+local UIScale = Instance.new("UIScale")
+UIScale.Scale = 1
+UIScale.Parent = SatouHubGui
+
+-- Warning Agreement Window
+local WarningAgreementFrame = Instance.new("Frame")
+WarningAgreementFrame.Name = "WarningAgreementFrame"
+WarningAgreementFrame.Size = UDim2.fromOffset(470, 365)
+WarningAgreementFrame.Position = UDim2.fromOffset(24, 70)
+WarningAgreementFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+WarningAgreementFrame.BorderSizePixel = 0
+WarningAgreementFrame.Active = true
+WarningAgreementFrame.ZIndex = 30
+WarningAgreementFrame.Parent = SatouHubGui
+Instance.new("UICorner", WarningAgreementFrame).CornerRadius = UDim.new(0, 12)
+local warnStroke = Instance.new("UIStroke", WarningAgreementFrame)
+warnStroke.Color = Color3.fromRGB(220, 145, 45)
+warnStroke.Thickness = 2
+
+local WarnTopBar = Instance.new("Frame")
+WarnTopBar.Size = UDim2.new(1, 0, 0, 42)
+WarnTopBar.BackgroundColor3 = Color3.fromRGB(36, 28, 22)
+WarnTopBar.BorderSizePixel = 0
+WarnTopBar.Active = true
+WarnTopBar.ZIndex = 31
+WarnTopBar.Parent = WarningAgreementFrame
+Instance.new("UICorner", WarnTopBar).CornerRadius = UDim.new(0, 12)
+
+local WarnTitle = Instance.new("TextLabel")
+WarnTitle.Size = UDim2.new(1, -24, 1, 0)
+WarnTitle.Position = UDim2.fromOffset(12, 0)
+WarnTitle.BackgroundTransparency = 1
+WarnTitle.Text = "SATOU HUB - SAFETY WARNING & AGREEMENT"
+WarnTitle.TextColor3 = Color3.fromRGB(255, 214, 130)
+WarnTitle.Font = Enum.Font.GothamBold
+WarnTitle.TextSize = 12
+WarnTitle.TextXAlignment = Enum.TextXAlignment.Left
+WarnTitle.ZIndex = 32
+WarnTitle.Parent = WarnTopBar
+
+local WarnScroll = Instance.new("ScrollingFrame")
+WarnScroll.Size = UDim2.new(1, -20, 1, -54)
+WarnScroll.Position = UDim2.fromOffset(10, 48)
+WarnScroll.BackgroundTransparency = 1
+WarnScroll.BorderSizePixel = 0
+WarnScroll.ScrollBarThickness = 4
+WarnScroll.CanvasSize = UDim2.fromOffset(0, 0)
+WarnScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+WarnScroll.ZIndex = 31
+WarnScroll.Parent = WarningAgreementFrame
+local warnLayout = Instance.new("UIListLayout", WarnScroll)
+warnLayout.Padding = UDim.new(0, 8)
+warnLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local WarnBody = Instance.new("TextLabel")
+WarnBody.Size = UDim2.new(1, 0, 0, 0)
+WarnBody.AutomaticSize = Enum.AutomaticSize.Y
+WarnBody.BackgroundColor3 = Color3.fromRGB(28, 31, 41)
+WarnBody.BorderSizePixel = 0
+WarnBody.Text = "WARNING - PLAY SMART & BE RESPONSIBLE:\n• Do not get caught: avoid obvious or reckless use around other players.\n• Use an alt account and private servers when possible to protect your main account.\n• Use at your own responsibility; you agree to play carefully and follow the rules."
+WarnBody.TextColor3 = Color3.fromRGB(240, 244, 252)
+WarnBody.Font = Enum.Font.Gotham
+WarnBody.TextSize = 11
+WarnBody.TextWrapped = true
+WarnBody.TextXAlignment = Enum.TextXAlignment.Left
+WarnBody.LayoutOrder = 1
+WarnBody.ZIndex = 32
+WarnBody.Parent = WarnScroll
+Instance.new("UICorner", WarnBody).CornerRadius = UDim.new(0, 8)
+local wbPad = Instance.new("UIPadding", WarnBody)
+wbPad.PaddingTop, wbPad.PaddingBottom, wbPad.PaddingLeft, wbPad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 10), UDim.new(0, 10)
+
+local SupportCard = Instance.new("Frame")
+SupportCard.Size = UDim2.new(1, 0, 0, 74)
+SupportCard.BackgroundColor3 = Color3.fromRGB(34, 24, 28)
+SupportCard.BorderSizePixel = 0
+SupportCard.LayoutOrder = 2
+SupportCard.ZIndex = 32
+SupportCard.Parent = WarnScroll
+Instance.new("UICorner", SupportCard).CornerRadius = UDim.new(0, 8)
+
+local SupportLabel = Instance.new("TextLabel")
+SupportLabel.Size = UDim2.new(1, -16, 0, 26)
+SupportLabel.Position = UDim2.fromOffset(8, 5)
+SupportLabel.BackgroundTransparency = 1
+SupportLabel.Text = "Support Satou Script: Like & Subscribe to @nah-i8q!"
+SupportLabel.TextColor3 = Color3.fromRGB(255, 220, 220)
+SupportLabel.Font = Enum.Font.GothamBold
+SupportLabel.TextSize = 11
+SupportLabel.TextWrapped = true
+SupportLabel.TextXAlignment = Enum.TextXAlignment.Left
+SupportLabel.ZIndex = 33
+SupportLabel.Parent = SupportCard
+
+local CopyLinkBtn = Instance.new("TextButton")
+CopyLinkBtn.Size = UDim2.new(0.56, -10, 0, 30)
+CopyLinkBtn.Position = UDim2.fromOffset(8, 36)
+CopyLinkBtn.BackgroundColor3 = Color3.fromRGB(185, 38, 42)
+CopyLinkBtn.BorderSizePixel = 0
+CopyLinkBtn.Text = "Copy Channel Link"
+CopyLinkBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CopyLinkBtn.Font = Enum.Font.GothamBold
+CopyLinkBtn.TextSize = 11
+CopyLinkBtn.ZIndex = 33
+CopyLinkBtn.Parent = SupportCard
+Instance.new("UICorner", CopyLinkBtn).CornerRadius = UDim.new(0, 6)
+
+local LikeSubBtn = Instance.new("TextButton")
+LikeSubBtn.Size = UDim2.new(0.44, -6, 0, 30)
+LikeSubBtn.Position = UDim2.new(0.56, 2, 0, 36)
+LikeSubBtn.BackgroundColor3 = Color3.fromRGB(52, 60, 78)
+LikeSubBtn.BorderSizePixel = 0
+LikeSubBtn.Text = "Like & Sub"
+LikeSubBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+LikeSubBtn.Font = Enum.Font.GothamBold
+LikeSubBtn.TextSize = 11
+LikeSubBtn.ZIndex = 33
+LikeSubBtn.Parent = SupportCard
+Instance.new("UICorner", LikeSubBtn).CornerRadius = UDim.new(0, 6)
+
+local AgreeCheckBtn = Instance.new("TextButton")
+AgreeCheckBtn.Size = UDim2.new(1, 0, 0, 38)
+AgreeCheckBtn.BackgroundColor3 = Color3.fromRGB(36, 42, 56)
+AgreeCheckBtn.BorderSizePixel = 0
+AgreeCheckBtn.Text = "[  ]  I understand: stay low-key, don't get caught & be responsible"
+AgreeCheckBtn.TextColor3 = Color3.fromRGB(245, 248, 255)
+AgreeCheckBtn.Font = Enum.Font.GothamBold
+AgreeCheckBtn.TextSize = 11
+AgreeCheckBtn.TextWrapped = true
+AgreeCheckBtn.LayoutOrder = 3
+AgreeCheckBtn.ZIndex = 32
+AgreeCheckBtn.Parent = WarnScroll
+Instance.new("UICorner", AgreeCheckBtn).CornerRadius = UDim.new(0, 7)
+
+local OpenHubBtn = Instance.new("TextButton")
+OpenHubBtn.Size = UDim2.new(1, 0, 0, 38)
+OpenHubBtn.BackgroundColor3 = Color3.fromRGB(48, 122, 82)
+OpenHubBtn.BorderSizePixel = 0
+OpenHubBtn.Text = "I Agree & Open Satou Hub"
+OpenHubBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+OpenHubBtn.Font = Enum.Font.GothamBold
+OpenHubBtn.TextSize = 12
+OpenHubBtn.LayoutOrder = 4
+OpenHubBtn.ZIndex = 32
+OpenHubBtn.Parent = WarnScroll
+Instance.new("UICorner", OpenHubBtn).CornerRadius = UDim.new(0, 7)
+
+-- Minimized Bubble
+local SatouBubble = Instance.new("TextButton")
+SatouBubble.Name = "SatouBubble"
+SatouBubble.Size = UDim2.fromOffset(62, 62)
+SatouBubble.Position = UDim2.fromOffset(22, 120)
+SatouBubble.BackgroundColor3 = Color3.fromRGB(54, 96, 185)
+SatouBubble.BorderSizePixel = 0
+SatouBubble.Text = "Satou"
+SatouBubble.TextColor3 = Color3.fromRGB(255, 255, 255)
+SatouBubble.Font = Enum.Font.GothamBold
+SatouBubble.TextSize = 14
+SatouBubble.AutoButtonColor = false
+SatouBubble.Visible = false
+SatouBubble.ZIndex = 20
+SatouBubble.Parent = SatouHubGui
+Instance.new("UICorner", SatouBubble).CornerRadius = UDim.new(1, 0)
+local bubbleStroke = Instance.new("UIStroke", SatouBubble)
+bubbleStroke.Color = Color3.fromRGB(145, 185, 255)
+bubbleStroke.Thickness = 2
+
+-- Main Hub Window
+local HubWindow = Instance.new("Frame")
+HubWindow.Name = "HubWindow"
+HubWindow.Size = UDim2.fromOffset(470, 365)
+HubWindow.Position = UDim2.fromOffset(20, 80)
+HubWindow.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+HubWindow.BorderSizePixel = 0
+HubWindow.Active = true
+HubWindow.Visible = false
+HubWindow.Parent = SatouHubGui
+Instance.new("UICorner", HubWindow).CornerRadius = UDim.new(0, 12)
+local hubStroke = Instance.new("UIStroke", HubWindow)
+hubStroke.Color = Color3.fromRGB(54, 62, 82)
+hubStroke.Thickness = 1
+
+local TopBar = Instance.new("Frame")
+TopBar.Name = "TopBar"
+TopBar.Size = UDim2.new(1, 0, 0, 42)
+TopBar.BackgroundColor3 = Color3.fromRGB(25, 28, 38)
+TopBar.BorderSizePixel = 0
+TopBar.Active = true
+TopBar.Parent = HubWindow
+Instance.new("UICorner", TopBar).CornerRadius = UDim.new(0, 12)
+
+local Dot = Instance.new("Frame")
+Dot.Size = UDim2.fromOffset(9, 9)
+Dot.Position = UDim2.fromOffset(12, 16.5)
+Dot.BackgroundColor3 = Color3.fromRGB(85, 150, 255)
+Dot.BorderSizePixel = 0
+Dot.Parent = TopBar
+Instance.new("UICorner", Dot).CornerRadius = UDim.new(1, 0)
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -185, 1, 0)
+TitleLabel.Position = UDim2.fromOffset(27, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "SATOU HUB"
+TitleLabel.TextColor3 = Color3.fromRGB(244, 248, 255)
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 13
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = TopBar
+
+local StateBadge = Instance.new("TextLabel")
+StateBadge.Size = UDim2.fromOffset(92, 24)
+StateBadge.Position = UDim2.new(1, -170, 0.5, -12)
+StateBadge.BackgroundColor3 = Color3.fromRGB(38, 43, 56)
+StateBadge.BorderSizePixel = 0
+StateBadge.Text = "PAUSED"
+StateBadge.TextColor3 = Color3.fromRGB(195, 205, 225)
+StateBadge.Font = Enum.Font.GothamBold
+StateBadge.TextSize = 10
+StateBadge.Parent = TopBar
+Instance.new("UICorner", StateBadge).CornerRadius = UDim.new(1, 0)
+
+local CollapseBtn = Instance.new("TextButton")
+CollapseBtn.Size = UDim2.fromOffset(32, 28)
+CollapseBtn.Position = UDim2.new(1, -72, 0.5, -14)
+CollapseBtn.BackgroundColor3 = Color3.fromRGB(44, 50, 65)
+CollapseBtn.BorderSizePixel = 0
+CollapseBtn.Text = "-"
+CollapseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CollapseBtn.Font = Enum.Font.GothamBold
+CollapseBtn.TextSize = 16
+CollapseBtn.Parent = TopBar
+Instance.new("UICorner", CollapseBtn).CornerRadius = UDim.new(0, 7)
+
+local HideBtn = Instance.new("TextButton")
+HideBtn.Size = UDim2.fromOffset(32, 28)
+HideBtn.Position = UDim2.new(1, -36, 0.5, -14)
+HideBtn.BackgroundColor3 = Color3.fromRGB(150, 48, 55)
+HideBtn.BorderSizePixel = 0
+HideBtn.Text = "X"
+HideBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+HideBtn.Font = Enum.Font.GothamBold
+HideBtn.TextSize = 13
+HideBtn.Parent = TopBar
+Instance.new("UICorner", HideBtn).CornerRadius = UDim.new(0, 7)
+
+local BodyFrame = Instance.new("Frame")
+BodyFrame.Name = "BodyFrame"
+BodyFrame.Size = UDim2.new(1, 0, 1, -42)
+BodyFrame.Position = UDim2.fromOffset(0, 42)
+BodyFrame.BackgroundTransparency = 1
+BodyFrame.Parent = HubWindow
+
+local Sidebar = Instance.new("Frame")
+Sidebar.Size = UDim2.new(0, 96, 1, 0)
+Sidebar.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
+Sidebar.BorderSizePixel = 0
+Sidebar.Parent = BodyFrame
+local sbPad = Instance.new("UIPadding", Sidebar)
+sbPad.PaddingTop, sbPad.PaddingBottom, sbPad.PaddingLeft, sbPad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10), UDim.new(0, 8), UDim.new(0, 8)
+local sbLayout = Instance.new("UIListLayout", Sidebar)
+sbLayout.Padding, sbLayout.SortOrder = UDim.new(0, 8), Enum.SortOrder.LayoutOrder
+
+local ContentScroll = Instance.new("ScrollingFrame")
+ContentScroll.Size = UDim2.new(1, -102, 1, -6)
+ContentScroll.Position = UDim2.fromOffset(99, 3)
+ContentScroll.BackgroundTransparency = 1
+ContentScroll.BorderSizePixel = 0
+ContentScroll.ScrollBarThickness = 5
+ContentScroll.ScrollBarImageColor3 = Color3.fromRGB(100, 120, 160)
+ContentScroll.CanvasSize = UDim2.fromOffset(0, 0)
+ContentScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ContentScroll.Parent = BodyFrame
+local csPad = Instance.new("UIPadding", ContentScroll)
+csPad.PaddingTop, csPad.PaddingBottom, csPad.PaddingLeft, csPad.PaddingRight = UDim.new(0, 4), UDim.new(0, 14), UDim.new(0, 4), UDim.new(0, 8)
+
+local function applyMobileLayout()
+	local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+	local isSmall = (vp.X < 700 or vp.Y < 500)
+	if isSmall then
+		UIScale.Scale = 1.05
+		WarningAgreementFrame.Size = UDim2.fromOffset(360, 280)
+		HubWindow.Size = UDim2.fromOffset(360, BodyFrame.Visible and 280 or 44)
+		Sidebar.Size = UDim2.new(0, 92, 1, 0)
+		ContentScroll.Size = UDim2.new(1, -98, 1, -6)
+		ContentScroll.Position = UDim2.fromOffset(95, 3)
+	else
+		UIScale.Scale = 1.25
+		WarningAgreementFrame.Size = UDim2.fromOffset(520, 400)
+		HubWindow.Size = UDim2.fromOffset(520, BodyFrame.Visible and 400 or 46)
+		Sidebar.Size = UDim2.new(0, 112, 1, 0)
+		ContentScroll.Size = UDim2.new(1, -118, 1, -6)
+		ContentScroll.Position = UDim2.fromOffset(115, 3)
+	end
+end
+applyMobileLayout()
+if Workspace.CurrentCamera then
+	Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(applyMobileLayout)
+end
+
+-- Pages
+local PageFarm = Instance.new("Frame")
+local PageOthers = Instance.new("Frame")
+local PageCredits = Instance.new("Frame")
+for _, item in ipairs({
+	{ frame = PageFarm, visible = true },
+	{ frame = PageOthers, visible = false },
+	{ frame = PageCredits, visible = false },
+}) do
+	item.frame.Size = UDim2.new(1, 0, 0, 0)
+	item.frame.AutomaticSize = Enum.AutomaticSize.Y
+	item.frame.BackgroundTransparency = 1
+	item.frame.Visible = item.visible
+	item.frame.Parent = ContentScroll
+	local l = Instance.new("UIListLayout", item.frame)
+	l.Padding, l.SortOrder = UDim.new(0, 8), Enum.SortOrder.LayoutOrder
+end
+
+local function makeTabBtn(text, order)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, 38)
+	b.BorderSizePixel = 0
+	b.Text = text
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 12
+	b.LayoutOrder = order
+	b.Parent = Sidebar
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
+	return b
+end
+
+local TabFarmBtn = makeTabBtn("Auto Farm", 1)
+local TabOthersBtn = makeTabBtn("Others", 2)
+local TabCreditsBtn = makeTabBtn("Credits", 3)
+
+local function selectTab(idx)
+	ContentScroll.CanvasPosition = Vector2.zero
+	PageFarm.Visible = (idx == 1)
+	PageOthers.Visible = (idx == 2)
+	PageCredits.Visible = (idx == 3)
+	for i, btn in ipairs({ TabFarmBtn, TabOthersBtn, TabCreditsBtn }) do
+		btn.BackgroundColor3 = (i == idx) and Color3.fromRGB(58, 98, 182) or Color3.fromRGB(32, 37, 50)
+		btn.TextColor3 = (i == idx) and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(185, 195, 215)
+	end
+end
+
+TabFarmBtn.MouseButton1Click:Connect(function() selectTab(1) end)
+TabOthersBtn.MouseButton1Click:Connect(function() selectTab(2) end)
+TabCreditsBtn.MouseButton1Click:Connect(function() selectTab(3) end)
+
+-- Helper builders
+local function makeCard(parent, order, title, desc)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+	card.BorderSizePixel = 0
+	card.LayoutOrder = order
+	card.Parent = parent
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+	local pad = Instance.new("UIPadding", card)
+	pad.PaddingTop, pad.PaddingBottom, pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
+	local list = Instance.new("UIListLayout", card)
+	list.Padding, list.SortOrder = UDim.new(0, 6), Enum.SortOrder.LayoutOrder
+
+	local tLbl = Instance.new("TextLabel")
+	tLbl.Size = UDim2.new(1, 0, 0, 18)
+	tLbl.BackgroundTransparency = 1
+	tLbl.Text = title
+	tLbl.TextColor3 = Color3.fromRGB(240, 245, 255)
+	tLbl.Font = Enum.Font.GothamBold
+	tLbl.TextSize = 13
+	tLbl.TextXAlignment = Enum.TextXAlignment.Left
+	tLbl.LayoutOrder = 1
+	tLbl.Parent = card
+
+	local dLbl = Instance.new("TextLabel")
+	dLbl.Size = UDim2.new(1, 0, 0, 0)
+	dLbl.AutomaticSize = Enum.AutomaticSize.Y
+	dLbl.BackgroundTransparency = 1
+	dLbl.Text = desc
+	dLbl.TextColor3 = Color3.fromRGB(165, 180, 205)
+	dLbl.Font = Enum.Font.Gotham
+	dLbl.TextSize = 11
+	dLbl.TextWrapped = true
+	dLbl.TextXAlignment = Enum.TextXAlignment.Left
+	dLbl.LayoutOrder = 2
+	dLbl.Parent = card
+
+	return card
+end
+
+local function makeToggleRow(parent, order, title, desc, initialOn, callback)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 44)
+	btn.BackgroundColor3 = Color3.fromRGB(32, 37, 49)
+	btn.BorderSizePixel = 0
+	btn.Text = ""
+	btn.AutoButtonColor = true
+	btn.LayoutOrder = order
+	btn.Parent = parent
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+
+	local tLbl = Instance.new("TextLabel")
+	tLbl.Size = UDim2.new(1, -68, 0, 18)
+	tLbl.Position = UDim2.fromOffset(10, 5)
+	tLbl.BackgroundTransparency = 1
+	tLbl.Text = title
+	tLbl.TextColor3 = Color3.fromRGB(242, 246, 255)
+	tLbl.Font = Enum.Font.GothamBold
+	tLbl.TextSize = 12
+	tLbl.TextXAlignment = Enum.TextXAlignment.Left
+	tLbl.Parent = btn
+
+	local dLbl = Instance.new("TextLabel")
+	dLbl.Size = UDim2.new(1, -68, 0, 15)
+	dLbl.Position = UDim2.fromOffset(10, 23)
+	dLbl.BackgroundTransparency = 1
+	dLbl.Text = desc
+	dLbl.TextColor3 = Color3.fromRGB(160, 175, 200)
+	dLbl.Font = Enum.Font.Gotham
+	dLbl.TextSize = 10
+	dLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	dLbl.TextXAlignment = Enum.TextXAlignment.Left
+	dLbl.Parent = btn
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.fromOffset(46, 24)
+	track.Position = UDim2.new(1, -56, 0.5, -12)
+	track.BorderSizePixel = 0
+	track.Parent = btn
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(20, 20)
+	knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	knob.BorderSizePixel = 0
+	knob.Parent = track
+	Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+	local state = initialOn
+	local function paint()
+		if state then
+			track.BackgroundColor3 = Color3.fromRGB(46, 154, 92)
+			knob.Position = UDim2.fromOffset(24, 2)
+		else
+			track.BackgroundColor3 = Color3.fromRGB(66, 74, 92)
+			knob.Position = UDim2.fromOffset(2, 2)
+		end
+	end
+	paint()
+
+	btn.MouseButton1Click:Connect(function()
+		state = not state
+		paint()
+		callback(state)
+	end)
+
+	return function(val)
+		state = val
+		paint()
+	end
+end
+
+local function makeChecklistCard(parent, order, title, desc, items, store)
+	local card = makeCard(parent, order, title, desc)
+	for i, item in ipairs(items) do
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 40)
+		row.BorderSizePixel = 0
+		row.Text = ""
+		row.AutoButtonColor = true
+		row.LayoutOrder = 2 + i
+		row.Parent = card
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.Size = UDim2.new(1, -16, 0, 17)
+		nameLbl.Position = UDim2.fromOffset(10, 4)
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.TextColor3 = Color3.fromRGB(248, 250, 255)
+		nameLbl.Font = Enum.Font.GothamBold
+		nameLbl.TextSize = 12
+		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+		nameLbl.Parent = row
+
+		local subLbl = Instance.new("TextLabel")
+		subLbl.Size = UDim2.new(1, -16, 0, 14)
+		subLbl.Position = UDim2.fromOffset(10, 22)
+		subLbl.BackgroundTransparency = 1
+		subLbl.Text = item.desc
+		subLbl.TextColor3 = Color3.fromRGB(190, 205, 230)
+		subLbl.Font = Enum.Font.Gotham
+		subLbl.TextSize = 10
+		subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		subLbl.TextXAlignment = Enum.TextXAlignment.Left
+		subLbl.Parent = row
+
+		local function refresh()
+			local on = store[item.key] == true
+			nameLbl.Text = (on and "[x]  " or "[  ]  ") .. item.label
+			row.BackgroundColor3 = on and Color3.fromRGB(38, 112, 74) or Color3.fromRGB(40, 45, 58)
+		end
+		refresh()
+
+		row.MouseButton1Click:Connect(function()
+			store[item.key] = not store[item.key]
+			refresh()
+		end)
+	end
+end
+
+-- ============================================================
+-- AUTO FARM PAGE
+-- ============================================================
+local FarmCard = makeCard(
+	PageFarm,
+	1,
+	"Auto Farm & Sustained Auto Block",
+	"Holds guard continuously while facing threats, then drops guard to attack when clear."
+)
+
+local StatusLabel = Instance.new("TextLabel")
+StatusLabel.Size = UDim2.new(1, 0, 0, 26)
+StatusLabel.BackgroundColor3 = Color3.fromRGB(20, 24, 33)
+StatusLabel.BorderSizePixel = 0
+StatusLabel.Text = "  Status: Ready (Frieza + Soldiers enabled)"
+StatusLabel.TextColor3 = Color3.fromRGB(190, 205, 230)
+StatusLabel.Font = Enum.Font.Gotham
+StatusLabel.TextSize = 11
+StatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+StatusLabel.LayoutOrder = 3
+StatusLabel.Parent = FarmCard
+Instance.new("UICorner", StatusLabel).CornerRadius = UDim.new(0, 6)
+
+local setFarmToggle = makeToggleRow(FarmCard, 4, "Auto Farm", "Locks Frieza first, then Frieza Soldiers & checked targets.", false, function(v)
+	HubState.autoFarm = v
+	StateBadge.Text = v and "FARMING" or "PAUSED"
+end)
+
+local setBlockToggle = makeToggleRow(FarmCard, 5, "Auto Block (Hold & Track)", "Holds guard while aiming at threats; releases when clear.", false, function(v)
+	HubState.autoBlock = v
+end)
+
+local setTPToggle = makeToggleRow(FarmCard, 6, "Auto Teleport", "Teleports behind the nearest checked target and faces it.", false, function(v)
+	HubState.autoTeleport = v
+end)
+
+makeToggleRow(FarmCard, 7, "Auto Attack", "Equips Ki Blast to shoot, then unequips to Punch.", true, function(v)
+	HubState.autoAttack = v
+end)
+
+makeToggleRow(FarmCard, 7.1, "Auto Shoot Ki Blasts (Fast)", "Standalone fast Ki Blast spam (mobile-safe, no glitch).", false, function(v)
+	HubState.autoKiBlastFast = v
+end)
+
+makeToggleRow(FarmCard, 7.2, "Auto Attack Fast (Punch)", "Standalone fast melee punch spam (mobile-safe, no glitch).", false, function(v)
+	HubState.autoPunchFast = v
+end)
+
+local PaceBtn = Instance.new("TextButton")
+PaceBtn.Size = UDim2.new(1, 0, 0, 36)
+PaceBtn.BackgroundColor3 = Color3.fromRGB(54, 96, 160)
+PaceBtn.BorderSizePixel = 0
+PaceBtn.Text = "Attack Pace: " .. ATTACK_PACES[currentPaceIndex].name
+PaceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+PaceBtn.Font = Enum.Font.GothamBold
+PaceBtn.TextSize = 12
+PaceBtn.LayoutOrder = 8
+PaceBtn.Parent = FarmCard
+Instance.new("UICorner", PaceBtn).CornerRadius = UDim.new(0, 7)
+
+PaceBtn.MouseButton1Click:Connect(function()
+	currentPaceIndex = (currentPaceIndex % #ATTACK_PACES) + 1
+	PaceBtn.Text = "Attack Pace: " .. ATTACK_PACES[currentPaceIndex].name
+end)
+
+local TPOnceBtn = Instance.new("TextButton")
+TPOnceBtn.Size = UDim2.new(1, 0, 0, 36)
+TPOnceBtn.BackgroundColor3 = Color3.fromRGB(52, 82, 138)
+TPOnceBtn.BorderSizePixel = 0
+TPOnceBtn.Text = "Teleport Once to Nearest Target"
+TPOnceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+TPOnceBtn.Font = Enum.Font.GothamBold
+TPOnceBtn.TextSize = 12
+TPOnceBtn.LayoutOrder = 9
+TPOnceBtn.Parent = FarmCard
+Instance.new("UICorner", TPOnceBtn).CornerRadius = UDim.new(0, 7)
+
+TPOnceBtn.MouseButton1Click:Connect(function()
+	local target, label = acquireFocusTarget()
+	if target and teleportToTarget(target) then
+		StatusLabel.Text = "  Status: TP -> " .. tostring(label)
+	else
+		StatusLabel.Text = "  Status: Waiting Frieza / Soldiers"
+	end
+end)
+
+local StopBtn = Instance.new("TextButton")
+StopBtn.Size = UDim2.new(1, 0, 0, 36)
+StopBtn.BackgroundColor3 = Color3.fromRGB(145, 46, 52)
+StopBtn.BorderSizePixel = 0
+StopBtn.Text = "Stop Auto Farm & Guard"
+StopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+StopBtn.Font = Enum.Font.GothamBold
+StopBtn.TextSize = 12
+StopBtn.LayoutOrder = 10
+StopBtn.Parent = FarmCard
+Instance.new("UICorner", StopBtn).CornerRadius = UDim.new(0, 7)
+
+StopBtn.MouseButton1Click:Connect(function()
+	HubState.autoFarm = false
+	HubState.autoBlock = false
+	HubState.autoTeleport = false
+	HubState.bossOrbit = false
+	clearOrbitState()
+	releaseCameraFocus()
+	setFarmToggle(false)
+	setBlockToggle(false)
+	setTPToggle(false)
+	lockedTarget = nil
+	lockedLabel = nil
+	StateBadge.Text = "PAUSED"
+	StatusLabel.Text = "  Status: Stopped"
+end)
+
+makeChecklistCard(PageFarm, 2, "Who to Attack (Checklist)", "Tap one or multiple targets to include them while farming.", {
+	{ key = "Frieza", label = "Frieza (Boss)", desc = "Workspace.Namek.NPCs.Frieza (high priority)." },
+	{ key = "Ginyu", label = "Ginyu (Boss)", desc = "Workspace.Namek.NPCs.Ginyu (high priority)." },
+	{ key = "FriezaSoldiers", label = "Frieza Soldiers", desc = "Workspace.Namek.NPCs.FriezaSoldiers while waiting." },
+	{ key = "Bandits", label = "Bandits", desc = "Targets Bandits when spawned." },
+	{ key = "BioMen", label = "BioMen", desc = "Targets BioMen when spawned." },
+	{ key = "Goku", label = "Goku", desc = "Targets Goku when present in the map." },
+	{ key = "Dummies", label = "Training Dummies", desc = "Targets Wooden Training Dummies." },
+}, HubState.attackTargets)
+
+makeChecklistCard(PageFarm, 3, "Kind of Attack (Checklist)", "Choose Ki Blast, Punch, or both (auto-switches tool for you).", {
+	{ key = "KiBlast", label = "Ki Blast", desc = "Equips 'Ki Blast' tool and fires at target." },
+	{ key = "Punch", label = "Punch", desc = "Unequips tool and punches target." },
+}, HubState.attackKinds)
+
+makeChecklistCard(PageFarm, 4, "Who to Auto Block Against (Checklist)", "Choose which bosses, mobs, NPCs, or players trigger Auto Block.", {
+	{ key = "Frieza", label = "Frieza (Boss)", desc = "Holds guard & tracks Frieza." },
+	{ key = "Ginyu", label = "Ginyu (Boss)", desc = "Holds guard & tracks Ginyu." },
+	{ key = "FriezaSoldiers", label = "Frieza Soldiers", desc = "Holds guard & tracks Frieza Soldiers." },
+	{ key = "Goku", label = "Goku (Boss)", desc = "Holds guard & tracks Goku while he is a threat." },
+	{ key = "Bandits", label = "Bandits", desc = "Holds guard & tracks nearby Bandits." },
+	{ key = "BioMen", label = "BioMen", desc = "Holds guard & tracks nearby BioMen." },
+	{ key = "Dummies", label = "Training Dummies", desc = "Holds guard near Training Dummies." },
+	{ key = "Players", label = "Other Players", desc = "Holds guard & tracks nearby players." },
+}, HubState.blockTargets)
+
+-- ============================================================
+-- OTHERS PAGE
+-- ============================================================
+local BoostCard = makeCard(
+	PageOthers,
+	1,
+	"Boosts & Rewards",
+	"Teleports near KingKai, triggers his prompt, and completes the dialogue."
+)
+
+local BoostBtn = Instance.new("TextButton")
+BoostBtn.Size = UDim2.new(1, 0, 0, 36)
+BoostBtn.BackgroundColor3 = Color3.fromRGB(165, 112, 32)
+BoostBtn.BorderSizePixel = 0
+BoostBtn.Text = "get 200% boost weight"
+BoostBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+BoostBtn.Font = Enum.Font.GothamBold
+BoostBtn.TextSize = 12
+BoostBtn.LayoutOrder = 3
+BoostBtn.Parent = BoostCard
+Instance.new("UICorner", BoostBtn).CornerRadius = UDim.new(0, 7)
+
+local BoostStatus = Instance.new("TextLabel")
+BoostStatus.Size = UDim2.new(1, 0, 0, 24)
+BoostStatus.BackgroundColor3 = Color3.fromRGB(20, 24, 33)
+BoostStatus.BorderSizePixel = 0
+BoostStatus.Text = "  Boost Status: Ready"
+BoostStatus.TextColor3 = Color3.fromRGB(190, 205, 230)
+BoostStatus.Font = Enum.Font.Gotham
+BoostStatus.TextSize = 11
+BoostStatus.TextXAlignment = Enum.TextXAlignment.Left
+BoostStatus.LayoutOrder = 4
+BoostStatus.Parent = BoostCard
+Instance.new("UICorner", BoostStatus).CornerRadius = UDim.new(0, 6)
+
+BoostBtn.MouseButton1Click:Connect(function()
+	local kingKai = findFallbackNPC("kingkai") or findFallbackNPC("king kai")
+	if not kingKai then
+		BoostStatus.Text = "  Boost Status: KingKai not found"
+		return
+	end
+	teleportToTarget(kingKai)
+	local prompt = kingKai:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and fireproximityprompt then
+		pcall(function() fireproximityprompt(prompt) end)
+	end
+	if DialogueRemote and DialogueRemote:IsA("RemoteEvent") then
+		pcall(function() DialogueRemote:FireServer() end)
+	end
+	BoostStatus.Text = "  Boost Status: Attempted KingKai dialogue"
+end)
+
+local UtilityCard = makeCard(
+	PageOthers,
+	2,
+	"No Lag & Utility",
+	"Reduce lag and keep your character moving smoothly."
+)
+
+makeToggleRow(UtilityCard, 3, "Anti-Lag (Boost FPS)", "Disables extra particles/trails and smooths materials.", false, function(v)
+	HubState.antiLag = v
+	if v then applyAntiLag(true) end
+end)
+makeToggleRow(UtilityCard, 4, "Anti-AFK", "Prevents Roblox from kicking you for being idle.", true, function(v)
+	HubState.antiAFK = v
+end)
+makeToggleRow(UtilityCard, 5, "No Clip", "Walk through walls and obstacles.", false, function(v)
+	HubState.noClip = v
+end)
+makeToggleRow(UtilityCard, 6, "Anti-Stun / Anti-Ragdoll", "Helps recover quickly from knockdowns or forced sit states.", false, function(v)
+	HubState.antiStun = v
+end)
+
+makeToggleRow(UtilityCard, 6.5, "Auto Lock-On (Target & Refresh)", "Re-locks on target switches (e.g. Ginyu) and refreshes periodically.", true, function(v)
+	HubState.autoLockOn = v
+	resetLockState()
+end)
+
+makeToggleRow(UtilityCard, 6.6, "Camera Focus on Boss", "Keeps the boss framed on-screen during orbit so Ki blasts land.", true, function(v)
+	HubState.cameraFocusOnBoss = v
+	if not v then releaseCameraFocus() end
+end)
+
+local setOrbitToggle = makeToggleRow(UtilityCard, 7, "Boss Orbit (Fly & Shoot)", "Flies in a wide orbit around the selected boss while shooting Ki.", false, function(v)
+	HubState.bossOrbit = v
+	if v then
+		HubState.autoTeleport = false
+		setTPToggle(false)
+	else
+		clearOrbitState()
+		resetLockState()
+		releaseCameraFocus()
+	end
+end)
+
+local OrbitRadiusBtn = Instance.new("TextButton")
+OrbitRadiusBtn.Size = UDim2.new(1, 0, 0, 32)
+OrbitRadiusBtn.BackgroundColor3 = Color3.fromRGB(48, 86, 148)
+OrbitRadiusBtn.BorderSizePixel = 0
+OrbitRadiusBtn.Text = "Orbit Distance: 48 studs (Tap to cycle)"
+OrbitRadiusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+OrbitRadiusBtn.Font = Enum.Font.GothamBold
+OrbitRadiusBtn.TextSize = 11
+OrbitRadiusBtn.LayoutOrder = 8
+OrbitRadiusBtn.Parent = UtilityCard
+Instance.new("UICorner", OrbitRadiusBtn).CornerRadius = UDim.new(0, 7)
+
+local radii = { 36, 48, 65, 85 }
+local radiusIdx = 2
+OrbitRadiusBtn.MouseButton1Click:Connect(function()
+	radiusIdx = (radiusIdx % #radii) + 1
+	HubState.orbitRadius = radii[radiusIdx]
+	OrbitRadiusBtn.Text = string.format("Orbit Distance: %d studs (Tap to cycle)", HubState.orbitRadius)
+end)
+
+local OrbitSpeedBtn = Instance.new("TextButton")
+OrbitSpeedBtn.Size = UDim2.new(1, 0, 0, 32)
+OrbitSpeedBtn.BackgroundColor3 = Color3.fromRGB(42, 74, 118)
+OrbitSpeedBtn.BorderSizePixel = 0
+OrbitSpeedBtn.Text = "Orbit Speed: Decent (Tap to cycle)"
+OrbitSpeedBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+OrbitSpeedBtn.Font = Enum.Font.GothamBold
+OrbitSpeedBtn.TextSize = 11
+OrbitSpeedBtn.LayoutOrder = 9
+OrbitSpeedBtn.Parent = UtilityCard
+Instance.new("UICorner", OrbitSpeedBtn).CornerRadius = UDim.new(0, 7)
+
+local speeds = {
+	{ name = "Slow", val = 1.05 },
+	{ name = "Decent", val = 1.65 },
+	{ name = "Fast", val = 2.50 },
+}
+local speedIdx = 2
+OrbitSpeedBtn.MouseButton1Click:Connect(function()
+	speedIdx = (speedIdx % #speeds) + 1
+	HubState.orbitSpeed = speeds[speedIdx].val
+	OrbitSpeedBtn.Text = string.format("Orbit Speed: %s (Tap to cycle)", speeds[speedIdx].name)
+end)
+
+makeChecklistCard(PageOthers, 3, "Boss Orbit Target (Checklist)", "Pick which boss to orbit far away from while firing Ki blasts.", {
+	{ key = "Frieza", label = "Frieza (Boss)", desc = "Orbits Frieza at a safe distance." },
+	{ key = "Ginyu", label = "Ginyu (Boss)", desc = "Orbits Ginyu at a safe distance." },
+	{ key = "Goku", label = "Goku (Boss)", desc = "Orbits Goku at a safe distance." },
+	{ key = "FriezaSoldiers", label = "Frieza Soldiers", desc = "Orbits a Frieza Soldier if no boss is up." },
+	{ key = "Bandits", label = "Bandits", desc = "Orbits a Bandit target." },
+	{ key = "BioMen", label = "BioMen", desc = "Orbits a BioMan target." },
+}, HubState.orbitTargets)
+
+-- ============================================================
+-- CREDITS PAGE
+-- ============================================================
+local CreditsCard = makeCard(
+	PageCredits,
+	1,
+	"Satou script - Like & Subscribe",
+	"Enjoying Satou Hub? Please Like & Subscribe to @nah-i8q and play responsibly without getting caught!"
+)
+
+local CreditCopyBtn = Instance.new("TextButton")
+CreditCopyBtn.Size = UDim2.new(1, 0, 0, 36)
+CreditCopyBtn.BackgroundColor3 = Color3.fromRGB(185, 38, 42)
+CreditCopyBtn.BorderSizePixel = 0
+CreditCopyBtn.Text = "Like & Subscribe (@nah-i8q) - Copy Link"
+CreditCopyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CreditCopyBtn.Font = Enum.Font.GothamBold
+CreditCopyBtn.TextSize = 12
+CreditCopyBtn.LayoutOrder = 3
+CreditCopyBtn.Parent = CreditsCard
+Instance.new("UICorner", CreditCopyBtn).CornerRadius = UDim.new(0, 7)
+
+local CreditSubbedBtn = Instance.new("TextButton")
+CreditSubbedBtn.Size = UDim2.new(1, 0, 0, 36)
+CreditSubbedBtn.BackgroundColor3 = Color3.fromRGB(48, 56, 74)
+CreditSubbedBtn.BorderSizePixel = 0
+CreditSubbedBtn.Text = "I Liked & Subscribed!"
+CreditSubbedBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CreditSubbedBtn.Font = Enum.Font.GothamBold
+CreditSubbedBtn.TextSize = 12
+CreditSubbedBtn.LayoutOrder = 4
+CreditSubbedBtn.Parent = CreditsCard
+Instance.new("UICorner", CreditSubbedBtn).CornerRadius = UDim.new(0, 7)
+
+local CreditUrlLabel = Instance.new("TextLabel")
+CreditUrlLabel.Size = UDim2.new(1, 0, 0, 26)
+CreditUrlLabel.BackgroundColor3 = Color3.fromRGB(20, 24, 33)
+CreditUrlLabel.BorderSizePixel = 0
+CreditUrlLabel.Text = "  https://www.youtube.com/@nah-i8q"
+CreditUrlLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+CreditUrlLabel.Font = Enum.Font.Gotham
+CreditUrlLabel.TextSize = 11
+CreditUrlLabel.TextXAlignment = Enum.TextXAlignment.Left
+CreditUrlLabel.LayoutOrder = 5
+CreditUrlLabel.Parent = CreditsCard
+Instance.new("UICorner", CreditUrlLabel).CornerRadius = UDim.new(0, 6)
+
+CreditCopyBtn.MouseButton1Click:Connect(function()
+	if setclipboard then
+		pcall(function() setclipboard("https://www.youtube.com/@nah-i8q") end)
+	end
+	CreditCopyBtn.Text = "Copied!"
+	task.delay(2, function()
+		CreditCopyBtn.Text = "Like & Subscribe (@nah-i8q) - Copy Link"
+	end)
+end)
+
+CreditSubbedBtn.MouseButton1Click:Connect(function()
+	CreditSubbedBtn.Text = "Thank you for subscribing!"
+	CreditSubbedBtn.BackgroundColor3 = Color3.fromRGB(38, 112, 74)
+end)
+
+-- Warning modal buttons
+CopyLinkBtn.MouseButton1Click:Connect(function()
+	if setclipboard then
+		pcall(function() setclipboard("https://www.youtube.com/@nah-i8q") end)
+	end
+	SupportLabel.Text = "Link copied! Paste into your browser."
+	CopyLinkBtn.Text = "Copied!"
+	task.delay(2, function() CopyLinkBtn.Text = "Copy Channel Link" end)
+end)
+
+LikeSubBtn.MouseButton1Click:Connect(function()
+	LikeSubBtn.Text = "Subbed!"
+	LikeSubBtn.BackgroundColor3 = Color3.fromRGB(38, 112, 74)
+	SupportLabel.Text = "Thanks for liking & subscribing to @nah-i8q!"
+end)
+
+AgreeCheckBtn.MouseButton1Click:Connect(function()
+	AgreeCheckBtn.Text = "[x]  I agree to play responsibly and not get caught"
+	AgreeCheckBtn.BackgroundColor3 = Color3.fromRGB(38, 112, 74)
+end)
+
+OpenHubBtn.MouseButton1Click:Connect(function()
+	WarningAgreementFrame.Visible = false
+	HubWindow.Position = UDim2.fromOffset(24, 70)
+	HubWindow.Visible = true
+	applyMobileLayout()
+end)
+
+CollapseBtn.MouseButton1Click:Connect(function()
+	local willHide = BodyFrame.Visible
+	BodyFrame.Visible = not willHide
+	CollapseBtn.Text = willHide and "+" or "-"
+	applyMobileLayout()
+end)
+
+HideBtn.MouseButton1Click:Connect(function()
+	SatouBubble.Position = UDim2.fromOffset(24, 70)
+	HubWindow.Visible = false
+	SatouBubble.Visible = true
+end)
+
+SatouBubble.MouseButton1Click:Connect(function()
+	SatouBubble.Visible = false
+	HubWindow.Visible = true
+end)
+
+-- Draggable windows (mouse + touch)
+local function makeDraggable(handle, target)
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragInput, dragStart, startPos = true, input, input.Position, target.Position
+		end
+	end)
+	handle.InputChanged:Connect(function(input)
+		if (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) and not dragInput then
+			dragInput = input
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput then
+			dragging, dragInput = false, nil
+		end
+	end)
+end
+
+makeDraggable(WarnTopBar, WarningAgreementFrame)
+makeDraggable(TopBar, HubWindow)
+makeDraggable(SatouBubble, SatouBubble)
+
+-- Main loop
+RunService.Heartbeat:Connect(function(dt)
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 then return end
+
+	if HubState.antiStun then
+		hum.Sit = false
+		hum.PlatformStand = false
+	end
+
+	if HubState.noClip or HubState.bossOrbit then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then part.CanCollide = false end
+		end
+	end
+
+	if HubState.bossOrbit then
+		local target, label = getOrbitBossTarget()
+		if target then
+			stepBossOrbit(dt, target)
+			StatusLabel.Text = string.format("  Status: Orbiting %s (%d st)", tostring(label), HubState.orbitRadius)
+		else
+			resetLockState()
+			StatusLabel.Text = "  Status: Orbit waiting for selected boss"
+		end
+		return
+	end
+
+	if HubState.autoFarm or HubState.autoTeleport then
+		local target, label = acquireFocusTarget()
+		if target then
+			teleportToTarget(target)
+			if HubState.autoFarm and HubState.autoAttack then
+				triggerGameLockOn(target, false)
+				performAutoAttack(target)
+			end
+			if HubState.cameraFocusOnBoss then
+				focusCameraOnTarget(target, dt)
+			end
+			local tHum = target:FindFirstChildOfClass("Humanoid")
+			local hp = tHum and math.floor(tHum.Health) or 0
+			StatusLabel.Text = string.format("  Status: Focus %s (HP:%d)", tostring(label), hp)
+		else
+			resetLockState()
+			StatusLabel.Text = "  Status: Waiting Frieza / Soldiers"
+		end
+	elseif HubState.autoKiBlastFast then
+		local target, label = acquireFocusTarget()
+		runStandaloneKiBlastFast(target)
+		StatusLabel.Text = target and ("  Status: Fast Ki -> " .. tostring(label)) or "  Status: Fast Ki (no target)"
+	elseif HubState.autoPunchFast then
+		local target, label = acquireFocusTarget()
+		if target then teleportToTarget(target) end
+		runStandalonePunchFast()
+		StatusLabel.Text = target and ("  Status: Fast Punch -> " .. tostring(label)) or "  Status: Fast Punch"
+	elseif HubState.autoBlock then
+		local threatened, srcName = hasBlockThreat()
+		if threatened then
+			StatusLabel.Text = "  Status: Guarding vs " .. tostring(srcName)
+		else
+			StatusLabel.Text = "  Status: Clear (ready)"
+		end
+	end
+end)
+
+selectTab(1)
